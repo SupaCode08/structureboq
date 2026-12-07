@@ -437,11 +437,104 @@ export function parseDxf(content: string, fileName: string) {
   const totalEntities = texts.length + dxfLines.length + polylines.length +
                         dimensions.length + inserts.length + circles.length + hatches.length;
 
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  const grow = (x: number, y: number) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  };
+  for (const l of dxfLines) { grow(l.x1, l.y1); grow(l.x2, l.y2); }
+  for (const p of polylines) for (const v of p.vertices) grow(v.x, v.y);
+  for (const c of circles) { grow(c.cx - c.radius, c.cy - c.radius); grow(c.cx + c.radius, c.cy + c.radius); }
+  for (const t of texts) grow(t.x, t.y);
+  const hasBounds = Number.isFinite(minX) && Number.isFinite(maxX) && (maxX > minX || maxY > minY);
+
   return {
     members,
     warnings,
     unit,
     layerCount: layers.size,
     entityCount: totalEntities,
+    preview: hasBounds
+      ? {
+          bounds: { minX, minY, maxX, maxY },
+          lines: dxfLines.map(l => ({ x1: l.x1, y1: l.y1, x2: l.x2, y2: l.y2 })),
+          polylines: polylines.map(p => ({ vertices: p.vertices, isClosed: p.isClosed })),
+          circles: circles.map(c => ({ cx: c.cx, cy: c.cy, radius: c.radius })),
+          texts: texts.map(t => ({ text: t.text, x: t.x, y: t.y, height: t.height })),
+        }
+      : null,
   };
+}
+
+export interface CadPreviewData {
+  bounds: { minX: number; minY: number; maxX: number; maxY: number };
+  lines: { x1: number; y1: number; x2: number; y2: number }[];
+  polylines: { vertices: { x: number; y: number }[]; isClosed: boolean }[];
+  circles: { cx: number; cy: number; radius: number }[];
+  texts: { text: string; x: number; y: number; height: number }[];
+}
+
+/** Render parsed DXF/DWG vector geometry onto a crisp white canvas PNG URL for PdfViewer. */
+export function renderCadPreviewUrl(preview: CadPreviewData | null, maxDim = 2000): string | null {
+  if (!preview || typeof document === 'undefined') return null;
+  const { minX, minY, maxX, maxY } = preview.bounds;
+  const dx = Math.max(1e-3, maxX - minX);
+  const dy = Math.max(1e-3, maxY - minY);
+  const pad = 48;
+  const aspect = dx / dy;
+  const cw = aspect >= 1 ? maxDim : Math.max(600, Math.round(maxDim * aspect));
+  const ch = aspect >= 1 ? Math.max(600, Math.round(maxDim / aspect)) : maxDim;
+  const scale = Math.min((cw - pad * 2) / dx, (ch - pad * 2) / dy);
+  const ox = (cw - dx * scale) / 2;
+  const oy = (ch - dy * scale) / 2;
+  const tx = (x: number) => ox + (x - minX) * scale;
+  const ty = (y: number) => ch - (oy + (y - minY) * scale);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, cw, ch);
+
+  ctx.strokeStyle = '#16233B';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  for (const l of preview.lines) {
+    ctx.moveTo(tx(l.x1), ty(l.y1));
+    ctx.lineTo(tx(l.x2), ty(l.y2));
+  }
+  for (const p of preview.polylines) {
+    if (p.vertices.length < 2) continue;
+    ctx.moveTo(tx(p.vertices[0].x), ty(p.vertices[0].y));
+    for (let i = 1; i < p.vertices.length; i++) ctx.lineTo(tx(p.vertices[i].x), ty(p.vertices[i].y));
+    if (p.isClosed) ctx.closePath();
+  }
+  ctx.stroke();
+
+  if (preview.circles.length) {
+    ctx.strokeStyle = '#1E40AF';
+    ctx.lineWidth = 1.4;
+    for (const c of preview.circles) {
+      const r = Math.max(1.5, c.radius * scale);
+      ctx.beginPath();
+      ctx.arc(tx(c.cx), ty(c.cy), r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  ctx.fillStyle = '#16233B';
+  for (const t of preview.texts) {
+    if (!t.text) continue;
+    const px = Math.max(10, Math.min(28, (t.height > 0 ? t.height * scale : 12)));
+    ctx.font = `600 ${Math.round(px)}px "Noto Sans Thai", sans-serif`;
+    ctx.fillText(t.text.slice(0, 48), tx(t.x), ty(t.y));
+  }
+
+  return canvas.toDataURL('image/png');
 }

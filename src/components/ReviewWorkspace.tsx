@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2, XCircle, ChevronLeft, ChevronRight, AlertTriangle,
-  Info, Undo2, Eye, Plus, Trash2, BookOpen, Table2, ListChecks, History,
+  Info, Undo2, Eye, Plus, Trash2, BookOpen, Table2, ListChecks, History, Copy, MapPin, Grid3X3, Ruler, ScanSearch,
 } from 'lucide-react';
 import type { CalculatedQuantity, EvidenceRef, ExtractedMember, FieldSource, MemberType, ReviewDecision } from '../engine/qsEngine';
 import { approvalFor, conflictStatuses, fieldsApprovalCannotCover } from '../engine/qsEngine';
-import type { CompletenessFinding } from '../engine/sheetMerge';
+import {
+  applyGridSpansToMembers, copyGridToPage, createDefaultPageGrid, createPlacedMember,
+  listMemberLevels, mergeDetectedGridAxis, seedPageGridFromReading, type PageGrid, type PageGridMap,
+} from '../engine/projectTools';
+import type { GridMode } from './PdfViewer';
+import type { CompletenessFinding, SheetReading } from '../engine/sheetMerge';
 import type { PageOcr } from '../pdf/types';
 import type { ReviewLogEntry } from '../engine/reviewLog';
 import { FootingRebarSets } from './FootingRebarSets';
@@ -31,6 +36,11 @@ interface ReviewWorkspaceProps {
   onUpdateMembers: (updates: { index: number; patch: Partial<ExtractedMember> }[]) => void;
   onAddMember?: (member: ExtractedMember) => void;
   onDeleteMember?: (index: number) => void;
+  onCloneFloor?: (fromLevel: string, toLevel: string) => void;
+  readings?: SheetReading[];
+  totalPages?: number;
+  pageGrids?: PageGridMap;
+  onUpdatePageGrid?: (page: number, grid: PageGrid) => void;
   ocrPages?: PageOcr[];
   reviewLog?: ReviewLogEntry[];
   onUndo?: (id: string) => void;
@@ -64,6 +74,11 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
   onUpdateMembers,
   onAddMember,
   onDeleteMember,
+  onCloneFloor,
+  readings = [],
+  totalPages = 0,
+  pageGrids = {},
+  onUpdatePageGrid,
   ocrPages = [],
   reviewLog = [],
   onUndo,
@@ -83,6 +98,14 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
   const [newType, setNewType] = useState<MemberType>('BEAM');
   const [newTag, setNewTag] = useState('B1');
   const [newLevel, setNewLevel] = useState('ชั้น 1');
+  const [showCloneForm, setShowCloneForm] = useState(false);
+  const [cloneFrom, setCloneFrom] = useState('');
+  const [cloneTo, setCloneTo] = useState('');
+  const [placeMode, setPlaceMode] = useState(false);
+  const [viewerPage, setViewerPage] = useState(1);
+  const [gridMode, setGridMode] = useState<GridMode>('view');
+  const [sectionMember, setSectionMember] = useState<ExtractedMember | undefined>(undefined);
+  const levels = useMemo(() => listMemberLevels(members), [members]);
 
   const reviewerRef = useRef<HTMLInputElement>(null);
 
@@ -124,6 +147,7 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
 
   const selected = items.find(i => i.itemId === selectedId) || queue[0] || null;
   const member = selected?.memberIndex !== undefined ? members[selected.memberIndex] : undefined;
+  const placeTarget = step === 'table' && sectionMember ? sectionMember : member;
   const sameTag = useMemo(
     () => (member ? members.map((m, i) => ({ m, i })).filter(({ m }) => m.tag === member.tag && m.memberType === member.memberType) : []),
     [members, member],
@@ -304,12 +328,12 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
   };
 
   return (
-    <div className="space-y-4">
-      {/* Calm Swiss Control Strip */}
-      <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="h-[calc(100vh-57px)] flex flex-col overflow-hidden bg-slate-50">
+      {/* Pinned Compact Control Strip */}
+      <div className="shrink-0 border-b border-slate-200 bg-white px-4 py-2 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           {/* Segmented Stepper */}
-          <div className="inline-flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-xl">
+          <div className="inline-flex flex-wrap items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
             {([
               ['codes', '1. รหัสโครงการ', BookOpen],
               ['table', '2. หน้าตัดตามเบอร์', Table2],
@@ -320,8 +344,8 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                 key={id}
                 type="button"
                 onClick={() => setStep(id)}
-                className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-semibold transition-all ${
-                  step === id ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md text-xs font-semibold transition-all ${
+                  step === id ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900 hover:bg-white'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5" />
@@ -350,11 +374,37 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
             {onAddMember && (
               <button
                 type="button"
-                onClick={() => setShowAddForm(v => !v)}
+                onClick={() => { setShowAddForm(v => !v); setShowCloneForm(false); }}
                 className="inline-flex items-center gap-1 h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold transition-colors"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>เพิ่มชิ้นส่วน</span>
+              </button>
+            )}
+            {onCloneFloor && levels.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCloneForm(v => !v);
+                  setShowAddForm(false);
+                  if (!cloneFrom) setCloneFrom(levels[0]);
+                  if (!cloneTo) setCloneTo(`${levels[0]} (โคลน)`);
+                }}
+                className={`inline-flex items-center gap-1 h-9 px-3 rounded-lg border text-xs font-semibold transition-colors ${showCloneForm ? 'bg-slate-900 border-slate-900 text-white' : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-800'}`}
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>โคลนชั้น</span>
+              </button>
+            )}
+            {onAddMember && placeTarget && (
+              <button
+                type="button"
+                onClick={() => setPlaceMode(v => !v)}
+                className={`inline-flex items-center gap-1 h-9 px-3 rounded-lg border text-xs font-semibold transition-colors ${placeMode ? 'bg-[#EA580C] border-[#EA580C] text-white' : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-800'}`}
+                title="คลิกบนแปลน PDF เพื่อวางชิ้นส่วนเบอร์ที่เลือกอยู่"
+              >
+                <MapPin className="w-3.5 h-3.5" />
+                <span>{placeMode ? `กำลังวาง ${placeTarget.tag}` : 'วางหมุดบนแบบ'}</span>
               </button>
             )}
           </div>
@@ -375,6 +425,36 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
             <span>เหล็ก <b className="text-slate-900">{totals.rb.toFixed(0)}</b> กก.</span>
           </div>
         </div>
+
+        {/* Inline Clone Floor Drawer */}
+        {showCloneForm && onCloneFloor && levels.length > 0 && (
+          <form
+            onSubmit={e => {
+              e.preventDefault();
+              if (!cloneFrom.trim() || !cloneTo.trim() || cloneFrom.trim() === cloneTo.trim()) return;
+              onCloneFloor(cloneFrom.trim(), cloneTo.trim());
+              setShowCloneForm(false);
+            }}
+            className="flex flex-wrap items-end gap-3 pt-3 border-t border-slate-100"
+          >
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500 mb-1">โคลนจากชั้น</label>
+              <select value={cloneFrom} onChange={e => setCloneFrom(e.target.value)} className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs">
+                {levels.map(lv => <option key={lv} value={lv}>{lv}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500 mb-1">ชื่อชั้นใหม่</label>
+              <input value={cloneTo} onChange={e => setCloneTo(e.target.value)} placeholder="เช่น ชั้น 3" className="h-9 w-40 rounded-lg border border-slate-200 px-2.5 text-xs" />
+            </div>
+            <button type="submit" disabled={!cloneTo.trim() || cloneTo.trim() === cloneFrom.trim()} className="h-9 px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold disabled:opacity-40">
+              ยืนยันโคลนชั้น
+            </button>
+            <button type="button" onClick={() => setShowCloneForm(false)} className="h-9 px-3 rounded-lg border border-slate-200 text-xs text-slate-600 hover:bg-slate-50">
+              ยกเลิก
+            </button>
+          </form>
+        )}
 
         {/* Inline Add Member Drawer */}
         {showAddForm && onAddMember && (
@@ -447,38 +527,197 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
 
       {/* History Step */}
       {step === 'history' && (
-        <div className="rounded-xl border border-slate-200 bg-white p-5">
-          <ReviewHistory
-            log={reviewLog}
-            memberCount={members.length}
-            onUndo={onUndo}
-            onOpen={i => { const it = items.find(x => x.memberIndex === i); if (it && onOpenItem) onOpenItem(it); }}
-          />
+        <div className="flex-1 overflow-y-auto p-5">
+          <div className="max-w-4xl mx-auto rounded-xl border border-slate-200 bg-white p-5">
+            <ReviewHistory
+              log={reviewLog}
+              memberCount={members.length}
+              onUndo={onUndo}
+              onOpen={i => { const it = items.find(x => x.memberIndex === i); if (it && onOpenItem) onOpenItem(it); }}
+            />
+          </div>
         </div>
       )}
 
-      {/* Spacious 50/50 Split-Screen Workspace */}
+      {/* Full-Viewport QuantaBOQ-style CAD Workspace (zero page scroll) */}
       {step !== 'history' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* LEFT PANE (Sticky 50%): Pure SourceViewer */}
-          <div className="lg:col-span-6 lg:sticky lg:top-[76px] rounded-xl border border-slate-200 bg-white p-3">
-            <SourceViewer
-              docId={docId}
-              evidence={activeEvidence}
-              theme={theme}
-              height={640}
-              context={items
-                .filter(i => i.itemId !== selected?.itemId)
-                .map(i => {
-                  const ev = i.provenance?.evidence?.[0];
-                  return ev ? { ...ev, memberType: i.memberType } : undefined;
-                })
-                .filter(Boolean) as any}
-            />
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+          {/* LEFT PANE (~68%): Full-height CAD Canvas + Pinned Gridline Bar */}
+          <div className="flex-1 min-w-0 min-h-[52vh] lg:min-h-0 flex flex-col bg-slate-200 relative overflow-hidden">
+            {onUpdatePageGrid && (
+              <div className="shrink-0 flex flex-wrap items-center gap-1.5 px-3 py-1.5 bg-white border-b border-slate-200 text-xs">
+                <span className="inline-flex items-center gap-1 font-semibold text-slate-700 mr-1">
+                  <Grid3X3 className="w-3.5 h-3.5 text-amber-500" />
+                  ผังกริด น.{viewerPage}
+                </span>
+                {!pageGrids[viewerPage] ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => { setGridMode(gridMode === 'crop' ? 'view' : 'crop'); setPlaceMode(false); }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded font-semibold ${gridMode === 'crop' ? 'bg-cyan-600 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'}`}
+                    >
+                      <ScanSearch className="w-3.5 h-3.5" />
+                      {gridMode === 'crop' ? 'กำลังลากครอบบับเบิล…' : 'ลากครอบแถวบับเบิล'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const seeded = seedPageGridFromReading(readings.find(r => r.page === viewerPage)) || createDefaultPageGrid();
+                        onUpdatePageGrid(viewerPage, seeded);
+                        setGridMode('edit');
+                      }}
+                      className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-medium"
+                    >
+                      + กริดเริ่มต้น
+                    </button>
+                    {Object.keys(pageGrids).length > 0 && (
+                      <select
+                        defaultValue=""
+                        onChange={e => {
+                          const srcP = Number(e.target.value);
+                          if (pageGrids[srcP]) {
+                            onUpdatePageGrid(viewerPage, copyGridToPage(pageGrids[srcP]));
+                            setGridMode('edit');
+                          }
+                          e.target.value = '';
+                        }}
+                        className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700"
+                      >
+                        <option value="">คัดลอกผังจากหน้า…</option>
+                        {Object.keys(pageGrids).map(Number).sort((a, b) => a - b).map(p => (
+                          <option key={p} value={p}>คัดลอกจากหน้า {p}</option>
+                        ))}
+                      </select>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {([
+                      ['crop', 'ครอบบับเบิล'],
+                      ['view', 'แสดง'],
+                      ['edit', 'ลากปรับเส้น'],
+                      ['calibrate', 'ปรับระยะ 2 เส้น'],
+                      ['off', 'ซ่อน'],
+                    ] as [GridMode, string][]).map(([m, label]) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => { setGridMode(m); if (m === 'edit' || m === 'calibrate' || m === 'crop') setPlaceMode(false); }}
+                        className={`px-2 py-1 rounded border font-medium ${
+                          gridMode === m
+                            ? m === 'calibrate' || m === 'crop' ? 'bg-cyan-600 text-white border-cyan-600' : 'bg-blue-600 text-white border-blue-600'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {m === 'crop' && <ScanSearch className="w-3 h-3 inline mr-1" />}
+                        {m === 'calibrate' && <Ruler className="w-3 h-3 inline mr-1" />}
+                        {label}
+                      </button>
+                    ))}
+                    {gridMode === 'edit' && (() => {
+                      const g = pageGrids[viewerPage];
+                      const nextXLabel = () => String(g.x.length + 1);
+                      const nextYLabel = () => String.fromCharCode(65 + (g.y.length % 26));
+                      const addLine = (axis: 'x' | 'y') => {
+                        const arr = g[axis];
+                        const last = arr[arr.length - 1];
+                        const prev = arr[arr.length - 2];
+                        const stepPos = last && prev ? Math.min(0.18, Math.max(0.06, last.pos - prev.pos)) : 0.12;
+                        const stepM = last && prev ? Math.max(1, Math.abs(last.offsetM - prev.offsetM)) : 3;
+                        const nextPos = Math.min(0.95, Number(((last?.pos ?? 0.5) + stepPos).toFixed(4)));
+                        const nextOffset = Number(((last?.offsetM ?? 0) + stepM).toFixed(2));
+                        const line = { label: axis === 'x' ? nextXLabel() : nextYLabel(), pos: nextPos, offsetM: nextOffset };
+                        onUpdatePageGrid(viewerPage, axis === 'x' ? { ...g, x: [...g.x, line] } : { ...g, y: [...g.y, line] });
+                      };
+                      const dropLast = (axis: 'x' | 'y') => {
+                        if (g[axis].length <= 2) return;
+                        onUpdatePageGrid(viewerPage, axis === 'x' ? { ...g, x: g.x.slice(0, -1) } : { ...g, y: g.y.slice(0, -1) });
+                      };
+                      const otherPages = Object.keys(pageGrids).map(Number).filter(p => p !== viewerPage).sort((a, b) => a - b);
+                      return (
+                        <span className="inline-flex flex-wrap items-center gap-1 ml-auto">
+                          <button type="button" onClick={() => addLine('x')} className="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-900 font-medium">+X</button>
+                          <button type="button" onClick={() => dropLast('x')} disabled={g.x.length <= 2} className="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-slate-600 disabled:opacity-40">−X</button>
+                          <button type="button" onClick={() => addLine('y')} className="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-900 font-medium">+Y</button>
+                          <button type="button" onClick={() => dropLast('y')} disabled={g.y.length <= 2} className="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-slate-600 disabled:opacity-40">−Y</button>
+                          {otherPages.length > 0 && (
+                            <select
+                              defaultValue=""
+                              onChange={e => {
+                                const srcP = Number(e.target.value);
+                                if (pageGrids[srcP]) onUpdatePageGrid(viewerPage, copyGridToPage(pageGrids[srcP]));
+                                e.target.value = '';
+                              }}
+                              className="px-1.5 py-0.5 rounded border border-slate-300 bg-white text-slate-700"
+                            >
+                              <option value="">ก๊อปจากหน้า…</option>
+                              {otherPages.map(p => <option key={p} value={p}>น.{p}</option>)}
+                            </select>
+                          )}
+                        </span>
+                      );
+                    })()}
+                  </>
+                )}
+              </div>
+            )}
+            <div className="flex-1 min-h-0 flex flex-col relative">
+              <SourceViewer
+                docId={docId}
+                evidence={activeEvidence}
+                theme={theme}
+                height="100%"
+                totalPages={totalPages}
+                onPageChange={setViewerPage}
+                pageGrids={pageGrids}
+                gridMode={gridMode}
+                onGridChange={onUpdatePageGrid}
+                onBubbleCrop={onUpdatePageGrid ? (page, axis, positions) => {
+                  const next = mergeDetectedGridAxis(pageGrids[page], axis, positions);
+                  onUpdatePageGrid(page, next);
+                  if (next.x.length > 0 && next.y.length > 0) setGridMode('view');
+                } : undefined}
+                onGridCalibrated={(page, nextGrid) => {
+                  const updates = applyGridSpansToMembers(members, nextGrid, page);
+                  if (updates.length > 0) onUpdateMembers(updates);
+                }}
+                onPickPoint={placeMode && gridMode !== 'edit' && gridMode !== 'calibrate' && gridMode !== 'crop' && placeTarget && onAddMember ? (page, pt) => onAddMember(createPlacedMember(placeTarget, page, pt, undefined, readings.find(r => r.page === page), pageGrids[page])) : undefined}
+                context={items
+                  .filter(i => i.itemId !== selected?.itemId)
+                  .map(i => {
+                    const ev = i.provenance?.evidence?.[0];
+                    return ev ? { ...ev, memberType: i.memberType } : undefined;
+                  })
+                  .filter(Boolean) as any}
+              />
+              {/* Floating bottom-left mode hint (never shifts canvas height) */}
+              {gridMode === 'crop' && (
+                <div className="pointer-events-none absolute bottom-3 left-3 z-30 max-w-md px-3 py-1.5 rounded-lg bg-slate-900/90 text-white text-xs shadow-lg">
+                  {(() => {
+                    const g = pageGrids[viewerPage];
+                    if (g?.x.length && !g.y.length) return `ได้แกน X แล้ว (${g.x.length} เส้น) — ลากครอบแถวบับเบิลแกน Y ต่อได้เลย`;
+                    if (g?.y.length && !g.x.length) return `ได้แกน Y แล้ว (${g.y.length} เส้น) — ลากครอบแถวบับเบิลแกน X ต่อได้เลย`;
+                    return 'ลากกรอบครอบแถวบับเบิลแกน X (แนวนอน) หรือแกน Y (แนวตั้ง) เพื่อสร้างเส้นกริด';
+                  })()}
+                </div>
+              )}
+              {gridMode === 'calibrate' && pageGrids[viewerPage] && (
+                <div className="pointer-events-none absolute bottom-3 left-3 z-30 max-w-md px-3 py-1.5 rounded-lg bg-cyan-900/90 text-white text-xs shadow-lg">
+                  คลิกเส้นกริด <b>2 เส้น</b> แกนเดียวกัน แล้วใส่ระยะจริง (ม.) — ทุกช่วงในแกนนั้นจะปรับสเกลตามอัตโนมัติ
+                </div>
+              )}
+              {placeMode && placeTarget && (
+                <div className="absolute bottom-3 left-3 z-30 flex items-center gap-2 px-3 py-1.5 rounded-lg bg-orange-600 text-white text-xs shadow-lg">
+                  <span>คลิกบนแบบเพื่อวาง <b>{placeTarget.tag}</b> ({TYPE_TH[placeTarget.memberType] || placeTarget.memberType})</span>
+                  <button type="button" onClick={() => setPlaceMode(false)} className="px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 font-semibold">เสร็จสิ้น</button>
+                </div>
+              )}
+            </div>
           </div>
 
-          {/* RIGHT PANE (50%): Clean Guided Review Form */}
-          <div className="lg:col-span-6 min-w-0 space-y-4">
+          {/* RIGHT PANE (~32%): Independent-scroll Inspector */}
+          <div className="w-full lg:w-[400px] xl:w-[450px] shrink-0 border-t lg:border-t-0 lg:border-l border-slate-200 bg-white overflow-y-auto p-4 space-y-4">
             {step === 'codes' && (
               <ProjectCodePanel
                 members={members}
@@ -489,7 +728,42 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
               />
             )}
 
-            {step === 'table' && (
+            {step === 'table' && (members.length === 0 ? (
+              <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+                <div>
+                  <h3 className="text-base font-semibold text-slate-900">เริ่มถอดปริมาณบนผังกริด (โหมดเร็ว)</h3>
+                  <p className="text-xs text-slate-500 mt-1">ยังไม่มีรายการชิ้นส่วนในโครงการ — จัดผังกริดด้านซ้ายแล้วเพิ่มชิ้นส่วนด้านล่างได้เลย</p>
+                </div>
+                <ol className="text-xs text-slate-700 space-y-1.5 bg-slate-50 border border-slate-200 rounded-lg p-3 list-decimal list-inside">
+                  <li>กด <b>ลากปรับเส้น</b> เพื่อลากเส้นประสีเหลืองหรือจุดกำเนิด X/Y ให้ตรงแบบหน้านี้</li>
+                  <li>กด <b>ปรับระยะ 2 เส้น</b> แล้วคลิกเส้นกริด 2 เส้นเพื่อใส่ระยะจริง (เมตร)</li>
+                  <li>เพิ่มเบอร์ชิ้นส่วนด้านล่าง แล้วกด <b>วางบนแบบ</b> เพื่อจิ้มลงจุดตัดกริด</li>
+                </ol>
+                {onAddMember && (
+                  <form onSubmit={handleCreateMember} className="space-y-3 pt-2 border-t border-slate-200">
+                    <div className="grid grid-cols-3 gap-2">
+                      <label className="text-xs text-slate-600">
+                        ประเภท
+                        <select value={newType} onChange={e => setNewType(e.target.value as MemberType)} className="mt-1 w-full h-9 rounded-md border border-slate-300 bg-white px-2 text-sm text-slate-900">
+                          {ADD_TYPES.map(t => <option key={t} value={t}>{TYPE_TH[t]}</option>)}
+                        </select>
+                      </label>
+                      <label className="text-xs text-slate-600">
+                        เบอร์ชิ้นส่วน
+                        <input value={newTag} onChange={e => setNewTag(e.target.value)} placeholder="เช่น B1, C1, F1" className="mt-1 w-full h-9 rounded-md border border-slate-300 px-2.5 text-sm text-slate-900" />
+                      </label>
+                      <label className="text-xs text-slate-600">
+                        ชั้น
+                        <input value={newLevel} onChange={e => setNewLevel(e.target.value)} placeholder="ชั้น 1" className="mt-1 w-full h-9 rounded-md border border-slate-300 px-2.5 text-sm text-slate-900" />
+                      </label>
+                    </div>
+                    <button type="submit" className="w-full h-9 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold">
+                      + เพิ่มชิ้นส่วนแรก
+                    </button>
+                  </form>
+                )}
+              </div>
+            ) : (
               <SectionTable
                 items={items}
                 members={members}
@@ -500,13 +774,14 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                 onRequestReviewer={() => reviewerRef.current?.focus()}
                 hideSourceViewer
                 onEvidenceChange={handleSectionEvidence}
+                onActiveMemberChange={setSectionMember}
                 onJumpToItem={(id) => {
                   setFilter('todo');
                   setSelectedId(id);
                   setStep('items');
                 }}
               />
-            )}
+            ))}
 
             {step === 'items' && (
               <div className="space-y-4">

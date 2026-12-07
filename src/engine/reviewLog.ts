@@ -151,6 +151,12 @@ export const canUndo = (e: ReviewLogEntry, memberCount: number, log: ReviewLogEn
   return true;
 };
 
+/** Ctrl+Z: the newest action still in force, if it can be undone (never skips back to an older one). */
+export const latestUndoable = (log: ReviewLogEntry[], memberCount: number): ReviewLogEntry | undefined => {
+  const newest = log.filter(e => !e.undoneAt).sort((a, b) => b.at.localeCompare(a.at))[0];
+  return newest && canUndo(newest, memberCount, log) ? newest : undefined;
+};
+
 export const fmtValue = (v: unknown) => (v === undefined || v === null || v === '' || v === 0 ? '—' : String(v));
 
 /** Entries that touched one member, newest first. */

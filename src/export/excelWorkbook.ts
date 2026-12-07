@@ -76,6 +76,23 @@ export function buildBoqWorkbook(result: any): XLSX.WorkBook {
     it.coverSource || '',
   ]);
   const wsDetails = XLSX.utils.aoa_to_sheet([detailedHeaders, ...detailedRows]);
+  if (detailedRows.length > 0) {
+    const lastRow = detailedRows.length + 1;
+    const totRow = lastRow + 1;
+    wsDetails[`A${totRow}`] = { t: 's', v: 'รวมทั้งหมด' };
+    wsDetails[`L${totRow}`] = { t: 'n', v: result.totalConcreteVolumeM3 || 0, f: `SUM(L2:L${lastRow})` };
+    wsDetails[`M${totRow}`] = { t: 'n', v: result.totalFormworkM2 || 0, f: `SUM(M2:M${lastRow})` };
+    wsDetails[`N${totRow}`] = { t: 'n', v: result.totalRebarWeightKg || 0, f: `SUM(N2:N${lastRow})` };
+    wsDetails[`O${totRow}`] = { t: 'n', v: result.totalProjectCostThb || 0, f: `SUM(O2:O${lastRow})` };
+    wsDetails['!ref'] = `A1:W${totRow}`;
+  }
+  wsDetails['!cols'] = [
+    { wch: 12 }, { wch: 14 }, { wch: 18 }, { wch: 14 }, { wch: 10 },
+    { wch: 8 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 10 },
+    { wch: 13 }, { wch: 13 }, { wch: 13 }, { wch: 15 },
+    { wch: 10 }, { wch: 14 }, { wch: 14 }, { wch: 28 }, { wch: 36 }, { wch: 24 },
+    { wch: 10 }, { wch: 16 },
+  ];
   XLSX.utils.book_append_sheet(wb, wsDetails, '2. รายการถอดแบบละเอียด');
 
   // Sheet 2.1: ตารางดัดและตัดเหล็กเสริมละเอียด (Bar Cut & Bend Schedule)
@@ -206,6 +223,16 @@ export function buildBoqWorkbook(result: any): XLSX.WorkBook {
   );
 
   const wsPorRor4 = XLSX.utils.aoa_to_sheet([porRor4Headers, ...porRor4Rows]);
+  const catEndRow = 1 + catKeys.length;
+  const catTotRow = catEndRow + 2;
+  for (let r = 2; r <= catEndRow; r++) {
+    const cell = wsPorRor4[`G${r}`];
+    if (cell) cell.f = `E${r}+F${r}`;
+  }
+  wsPorRor4[`E${catTotRow}`] = { t: 'n', v: totalMatAll, f: `SUM(E2:E${catEndRow})` };
+  wsPorRor4[`F${catTotRow}`] = { t: 'n', v: totalLaborAll, f: `SUM(F2:F${catEndRow})` };
+  wsPorRor4[`G${catTotRow}`] = { t: 'n', v: totalDirectCostAll, f: `SUM(G2:G${catEndRow})` };
+  wsPorRor4['!cols'] = [{ wch: 10 }, { wch: 42 }, { wch: 10 }, { wch: 10 }, { wch: 16 }, { wch: 16 }, { wch: 18 }];
   XLSX.utils.book_append_sheet(wb, wsPorRor4, '4. แบบ ปร.4 แยก 6 หมวด');
 
   // Sheet 5: แบบ ปร.5 สรุป Factor F กรมบัญชีกลาง
@@ -242,6 +269,9 @@ export function buildBoqWorkbook(result: any): XLSX.WorkBook {
   ];
 
   const wsPorRor5 = XLSX.utils.aoa_to_sheet(porRor5Data);
+  wsPorRor5['C5'] = { t: 'n', v: totalDirectCostAll, f: `'4. แบบ ปร.4 แยก 6 หมวด'!G${catTotRow}` };
+  wsPorRor5['E5'] = { t: 'n', v: totalWithFactorF, f: 'ROUND(C5*D5,2)' };
+  wsPorRor5['!cols'] = [{ wch: 8 }, { wch: 44 }, { wch: 18 }, { wch: 14 }, { wch: 20 }, { wch: 30 }];
   XLSX.utils.book_append_sheet(wb, wsPorRor5, '5. แบบ ปร.5 สรุป Factor F');
 
   // Sheet 6: system takeoff vs the real BOQ (when one was loaded)
@@ -305,6 +335,13 @@ export function buildBoqWorkbook(result: any): XLSX.WorkBook {
       return [r.label, specValueText(r.key, (specs as any)[r.key]), vs ? srcTh[vs.source] || vs.source : 'ไม่มีที่มา (ค่าเริ่มต้น)', vs?.note || '', vs?.by || '', vs?.at || '', r.affects,
         result.items.filter((it: any) => it.specKeysUsed?.includes(r.key)).length];
     }),
+    // waste factors actually applied to material cost (net quantities above carry no waste)
+    ...WASTE_SPECS.map(([key, label]) => {
+      const vs = specs.valueSources?.[key];
+      const v = (specs as any)[key] ?? 0;
+      const src = vs ? srcTh[vs.source] || vs.source : v === DEFAULT_MATERIAL_SPECS[key] ? 'ค่าเริ่มต้นในโปรแกรม (ไม่มีที่มา)' : 'ตั้งในหน้าต่างสเปกวัสดุ (ไม่ได้บันทึกที่มา)';
+      return [label, `${v} %`, src, vs?.note || '', vs?.by || '', vs?.at || '', 'ค่าวัสดุ (ปริมาณสุทธิไม่บวกเผื่อ)', ''];
+    }),
   ]), '7.1 สมมติฐานสเปก');
 
   // Sheet 7.2: values the drawing's sources disagree on, and who ruled what, from which page, why and when
@@ -359,6 +396,12 @@ export function buildBoqWorkbook(result: any): XLSX.WorkBook {
 
   return wb;
 }
+
+const WASTE_SPECS: [keyof typeof DEFAULT_MATERIAL_SPECS, string][] = [
+  ['concreteWastagePct', 'เผื่อเสียคอนกรีต'],
+  ['formworkWastagePct', 'เผื่อเสียไม้แบบ'],
+  ['rebarWastagePct', 'เผื่อเสียเหล็กเสริม'],
+];
 
 export function workbookFileName(projectName: string) {
   return `BOQ_${(projectName || 'Project').replace(/\.[^/.]+$/, '').replace(/\s+/g, '_')}_Takeoff.xlsx`;

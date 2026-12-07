@@ -19,6 +19,7 @@ interface SectionTableProps {
   onRequestReviewer?: () => void;
   hideSourceViewer?: boolean;
   onEvidenceChange?: (evidence: EvidenceRef[]) => void;
+  onActiveMemberChange?: (member: ExtractedMember | undefined) => void;
   onJumpToItem?: (itemId: string) => void;
 }
 
@@ -55,6 +56,7 @@ export const SectionTable: React.FC<SectionTableProps> = ({
   onRequestReviewer,
   hideSourceViewer = false,
   onEvidenceChange,
+  onActiveMemberChange,
   onJumpToItem,
 }) => {
   const [drafts, setDrafts] = useState<Record<string, Partial<ExtractedMember>>>({});
@@ -163,6 +165,11 @@ export const SectionTable: React.FC<SectionTableProps> = ({
   useEffect(() => {
     onEvidenceChange?.(evidence);
   }, [evidence, onEvidenceChange]);
+
+  const activeMember = open ? members[open.idx[0]] : undefined;
+  useEffect(() => {
+    onActiveMemberChange?.(activeMember);
+  }, [activeMember, onActiveMemberChange]);
 
   if (!open) return null;
 
