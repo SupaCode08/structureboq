@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { logEntryFor, undoEntry, canUndo, addEntry, readingSignature, latestUndoable } from './reviewLog.ts';
+import { logEntryFor, undoEntry, canUndo, addEntry, readingSignature, savedReviewState, latestUndoable } from './reviewLog.ts';
 
 const m = (tag: string, extra: any = {}) => ({ tag, memberType: 'FOOTING', gridLocation: 'A/1', count: 1, width: 0.9, depth: 0.9, length: 0, ...extra }) as any;
 
@@ -56,4 +56,14 @@ test('Ctrl+Z picks only the newest action still in force, never an older one', (
   assert.equal(latestUndoable([e1, add], 4), undefined);
   // once the add is undone, the edit becomes the newest
   assert.equal(latestUndoable([e1, { ...add, undoneAt: 'x' }], 2)?.id, e1.id);
+});
+
+test('a saved review is restored only on the same reading; one of another reading is stale, never silently same', () => {
+  const m = (tag: string, width = 0.2) => ({ tag, memberType: 'BEAM', count: 1, unit: 'm', level: '1', gridLocation: 'A/1-A/2', width, depth: 0.4, length: 3 }) as any;
+  const reading = [m('B1')];
+  assert.equal(savedReviewState(null, reading), 'none');
+  assert.equal(savedReviewState({ base: readingSignature(reading) }, reading), 'same');
+  assert.equal(savedReviewState({ base: JSON.stringify(reading) }, reading), 'same', 'reviews saved before the hash still restore');
+  assert.equal(savedReviewState({ base: readingSignature([m('B1', 0.25)]) }, reading), 'stale');
+  assert.equal(readingSignature(reading).length, 64, 'a hash, not the whole reading again');
 });

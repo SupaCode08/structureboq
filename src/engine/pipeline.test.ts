@@ -189,6 +189,17 @@ test('Vision self-consistency: members seen by only one pass are kept with lower
   assert.ok(c.instances.find(i => i.tag === 'BX')!.confidence! < 0.9); // seen once
 });
 
+test('Merge: a thickness measured off the drawn section is sourced "measured", flagged, and confirmable', () => {
+  const measuredSheets = sheets.map(s => ({ ...s, sections: s.sections?.map(d => d.tag === 'S0' ? { ...d, measured_fields: ['thickness'] } : d) }));
+  const r = mergeSheetReadings(measuredSheets, 'set.pdf', { columnStubHeightM: 1, storeyHeightM: 3, stairWidthM: 0.9, footingVariant: 'แผ่' });
+  const s0 = r.members.find(m => m.tag === 'S0')!;
+  assert.equal(s0.provenance!.fieldSources.length, 'measured');
+  assert.equal(s0.provenance!.fieldSources.width, 'grid', 'grid spans stay grid');
+  assert.equal(r.members.find(m => m.tag === 'SP')!.provenance!.fieldSources.length, 'inferred', 'other members untouched');
+  const q = calculateMember(s0, 0);
+  assert.ok(q.flags!.some(f => f.code === 'FIELD_MEASURED' && f.severity === 'info'));
+});
+
 test('Completeness: section details never placed on a plan are reported as possible omissions', () => {
   const r = mergeSheetReadings([...sheets, {
     page: 10, sheet_type: 'section_detail', instances: [],

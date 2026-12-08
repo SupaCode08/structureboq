@@ -113,8 +113,16 @@ export interface ProjectBackup {
   /** serializeProjectArchive output without pdfBase64 */
   raw: string;
   pdfFileName?: string;
+  /** old backups: the drawing inline (newer ones keep it once in the PDF store under pdfKey) */
   pdfBytes?: Uint8Array;
+  pdfKey?: string;
 }
+
+/** Drawings in the backup PDF store that no backup slot points to any more. */
+export const unusedBackupPdfs = (backups: (ProjectBackup | undefined)[], keys: string[]) => {
+  const used = new Set(backups.map(b => b?.pdfKey));
+  return keys.filter(k => !used.has(k));
+};
 
 /** Chunked Uint8Array -> base64 (safe for multi-MB PDFs without call-stack overflow). */
 export function bytesToBase64(bytes: Uint8Array): string {
@@ -182,6 +190,8 @@ export interface GridAxisLine {
   pos: number;
   /** Real-world cumulative distance from the first line in meters */
   offsetM: number;
+  /** From a bubble crop: true = sits on the gridline drawn on the sheet, false = only the bubble middle was found */
+  onDrawnLine?: boolean;
 }
 
 export interface PageGrid {
@@ -196,18 +206,19 @@ export type PageGridMap = Record<number, PageGrid>;
 const clamp01 = (v: number) => Math.max(0.02, Math.min(0.98, Number(v.toFixed(4))));
 
 /** Create a starter gridline layout so users can align immediately on any PDF page (even without OCR). */
+// spacing stays 0 (shown as "?") until the user enters a distance: no guessed bay size
 export function createDefaultPageGrid(): PageGrid {
   return {
     x: [
       { label: '1', pos: 0.25, offsetM: 0 },
-      { label: '2', pos: 0.5, offsetM: 3 },
-      { label: '3', pos: 0.75, offsetM: 6 },
+      { label: '2', pos: 0.5, offsetM: 0 },
+      { label: '3', pos: 0.75, offsetM: 0 },
     ],
     y: [
       { label: 'A', pos: 0.25, offsetM: 0 },
-      { label: 'B', pos: 0.42, offsetM: 3 },
-      { label: 'C', pos: 0.58, offsetM: 6 },
-      { label: 'D', pos: 0.75, offsetM: 9 },
+      { label: 'B', pos: 0.42, offsetM: 0 },
+      { label: 'C', pos: 0.58, offsetM: 0 },
+      { label: 'D', pos: 0.75, offsetM: 0 },
     ],
   };
 }
@@ -221,67 +232,97 @@ export function copyGridToPage(source: PageGrid): PageGrid {
 }
 
 /**
- * Detect gridline bubble centers from a 1D ink-density profile [0..1] across a cropped strip.
- * Pure & deterministic so it runs in <5ms with zero OCR and is directly unit-testable.
+ * Grid bubbles inside a box the user dragged over one row (axis 'x') or column (axis 'y') of bubbles.
+ * `dark` is the box's pixels, 1 = ink, row by row (w x h). Returns, in box pixels, each bubble's middle along the axis
+ * (`c`, pixel centres at i + 0.5), its radius `r` and its middle across the box (`across`).
+ * A line across the box at a ring cuts ink at least twice (both arcs) whatever the ink weight, so candidates are the
+ * stretches cut 2+ times. Each must be round: ink on a circle of about its half width all around, at the best spot
+ * across the box. The circle's middle is the center whatever the digit inside leans to; dimension text, ticks and
+ * lines between the bubbles are not round and are dropped.
  */
-export function detectBubblePositionsFromProfile(
-  profile: number[],
-  stripStart: number,
-  stripEnd: number,
-): number[] {
-  const n = profile.length;
-  if (n < 8 || stripEnd <= stripStart) return [];
-  let maxVal = 0;
-  let sum = 0;
-  for (let i = 0; i < n; i++) {
-    if (profile[i] > maxVal) maxVal = profile[i];
-    sum += profile[i];
-  }
-  if (maxVal < 0.04) return [];
-  const mean = sum / n;
-  const thresh = Math.max(0.04, Math.min(maxVal * 0.32, mean + (maxVal - mean) * 0.25));
-
-  // Find contiguous ink runs
-  const raw: [number, number][] = [];
-  let start = -1;
-  for (let i = 0; i < n; i++) {
-    if (profile[i] >= thresh) {
-      if (start === -1) start = i;
-    } else if (start !== -1) {
-      raw.push([start, i - 1]);
+export function detectBubblesInCrop(dark: Uint8Array, w: number, h: number, axis: 'x' | 'y'): { c: number; r: number; across: number }[] {
+  const n = axis === 'x' ? w : h;
+  const m = axis === 'x' ? h : w;
+  if (n < 8 || m < 4) return [];
+  const at = (i: number, j: number) => (i < 0 || j < 0 || i >= n || j >= m ? 0 : axis === 'x' ? dark[j * w + i] : dark[i * w + j]);
+  const cuts = new Array<number>(n).fill(0);
+  for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) if (at(i, j) && !at(i, j - 1)) cuts[i]++;
+  const mergeGap = Math.max(1, Math.round(n * 0.01)); // a broken arc on a scan
+  const runs: [number, number][] = [];
+  for (let i = 0, start = -1; i <= n; i++) {
+    const on = i < n && cuts[i] >= 2;
+    if (on && start === -1) start = i;
+    if (!on && start !== -1) {
+      const prev = runs[runs.length - 1];
+      if (prev && start - prev[1] - 1 <= mergeGap) prev[1] = i - 1;
+      else runs.push([start, i - 1]);
       start = -1;
     }
   }
-  if (start !== -1) raw.push([start, n - 1]);
-
-  // Merge small internal gaps inside a single bubble ring (hollow circle has 2 walls + digit)
-  const mergeGap = Math.max(2, Math.round(n * 0.025));
-  const merged: [number, number][] = [];
-  for (const seg of raw) {
-    const prev = merged[merged.length - 1];
-    if (prev && seg[0] - prev[1] <= mergeGap) {
-      prev[1] = seg[1];
-    } else {
-      merged.push([seg[0], seg[1]]);
+  // ink near the circle, at 24 points; the ring line is about 1/40 of the radius thick or more
+  const nearInk = (i: number, j: number, t: number) => {
+    for (let di = -t; di <= t; di++) for (let dj = -t; dj <= t; dj++) if (at(Math.round(i) + di, Math.round(j) + dj)) return true;
+    return false;
+  };
+  const round = (c: number, r: number) => {
+    const t = Math.max(1, Math.round(r / 12));
+    let best = 0, bestJ = 0;
+    for (let cj = Math.ceil(r); cj <= m - 1 - r; cj++) {
+      let hit = 0;
+      for (let k = 0; k < 24; k++) if (nearInk(c + r * Math.cos((k * Math.PI) / 12), cj + r * Math.sin((k * Math.PI) / 12), t)) hit++;
+      if (hit / 24 > best) { best = hit / 24; bestJ = cj; }
     }
-  }
-
-  // Filter out hairline noise (< 0.8% of strip) and compute weighted centroid per bubble
-  const minWidth = Math.max(2, Math.round(n * 0.008));
-  const centers: number[] = [];
-  for (const [a, b] of merged) {
-    if (b - a + 1 < minWidth) continue;
-    let wSum = 0;
-    let wx = 0;
-    for (let i = a; i <= b; i++) {
-      wSum += profile[i];
-      wx += i * profile[i];
+    return [best, bestJ];
+  };
+  const found: { c: number; r: number; across: number }[] = [];
+  for (const [a, b] of runs) {
+    if (b - a < 4) continue;
+    // the run may hold a line end or tick next to the ring: fit the circle near its middle and half width
+    const step = Math.max(1, Math.round((b - a) / 50));
+    let best = 0, fit = { c: 0, r: 0, across: 0 };
+    for (let dc = -2 * step; dc <= 2 * step; dc += step) for (let dr = -2 * step; dr <= step; dr += step) {
+      const c = (a + b) / 2 + dc, r = (b - a) / 2 + dr;
+      if (r < 2) continue;
+      const [sc, cj] = round(c, r);
+      if (sc > best) { best = sc; fit = { c: c + 0.5, r, across: cj + 0.5 }; }
     }
-    const idxCenter = wSum > 0 ? wx / wSum : (a + b) / 2;
-    const norm = stripStart + (idxCenter / Math.max(1, n - 1)) * (stripEnd - stripStart);
-    centers.push(clamp01(norm));
+    if (best >= 0.8) found.push(fit);
   }
-  return centers;
+  return found;
+}
+
+/**
+ * The gridline drawn from a bubble: within the bubble's radius `r` of its middle `c` (pixels along the axis), the
+ * pixel lines that stay inked over most of the stretch from the ring edge out to 5 radii on either side. Dash-dot
+ * gridlines pass (about 70% ink). Returns the middle of that line's thickness, or null when no gridline is drawn there.
+ */
+export function snapToDrawnLine(dark: Uint8Array, w: number, h: number, axis: 'x' | 'y', c: number, across: number, r: number): number | null {
+  const n = axis === 'x' ? w : h;
+  const m = axis === 'x' ? h : w;
+  const at = (i: number, j: number) => (i < 0 || j < 0 || i >= n || j >= m ? 0 : axis === 'x' ? dark[j * w + i] : dark[i * w + j]);
+  const inkShare = (i: number) => {
+    let best = 0;
+    for (const dir of [-1, 1]) {
+      const from = Math.round(across + dir * (r + 2));
+      const len = Math.min(Math.round(5 * r), dir > 0 ? m - 1 - from : from);
+      if (len < r) continue; // too little of the sheet around the bubble to tell
+      let ink = 0;
+      for (let k = 0; k <= len; k++) ink += at(i, from + dir * k);
+      best = Math.max(best, ink / (len + 1));
+    }
+    return best;
+  };
+  // each band of inked pixel lines is one drawn line; keep the one nearest the bubble middle
+  let best: number | null = null;
+  for (let i = Math.floor(c - r), hi = Math.ceil(c + r); i <= hi; i++) {
+    if (inkShare(i) < 0.5) continue;
+    let j = i;
+    while (j + 1 <= hi && inkShare(j + 1) >= 0.5) j++;
+    const mid = (i + j) / 2 + 0.5;
+    if (best === null || Math.abs(mid - c) < Math.abs(best - c)) best = mid;
+    i = j;
+  }
+  return best;
 }
 
 /** Merge newly cropped bubble positions into an existing (or empty) PageGrid axis. */
@@ -289,15 +330,19 @@ export function mergeDetectedGridAxis(
   prev: PageGrid | undefined,
   axis: 'x' | 'y',
   positions: number[],
+  onDrawnLine?: boolean[],
 ): PageGrid {
-  const sorted = [...positions].sort((a, b) => a - b);
-  const first = sorted[0] ?? 0;
-  const second = sorted[1] ?? first + 0.2;
-  const unitScale = second > first ? 3 / (second - first) : 10;
+  const order = positions.map((_, i) => i).sort((a, b) => positions[a] - positions[b]);
+  const sorted = order.map(i => positions[i]);
+  const old = prev?.[axis];
+  // the same bubbles cropped again (to centre the lines): keep the names and distances already entered
+  const keep = old && old.length === sorted.length ? [...old].sort((a, b) => a.pos - b.pos) : null;
+  // spacing is unknown until the user enters a distance: offsets stay 0 (shown as "?"), never a guessed 3 m bay
   const lines: GridAxisLine[] = sorted.map((pos, i) => ({
-    label: axis === 'x' ? String(i + 1) : String.fromCharCode(65 + (i % 26)),
+    label: keep ? keep[i].label : axis === 'x' ? String(i + 1) : String.fromCharCode(65 + (i % 26)),
     pos: clamp01(pos),
-    offsetM: i === 0 ? 0 : Number(((pos - first) * unitScale).toFixed(2)),
+    offsetM: keep ? keep[i].offsetM : 0,
+    ...(onDrawnLine ? { onDrawnLine: onDrawnLine[order[i]] } : {}),
   }));
   return {
     x: axis === 'x' ? lines : (prev?.x ? prev.x.map(l => ({ ...l })) : []),
@@ -316,7 +361,8 @@ export function shiftPageGrid(grid: PageGrid, dx: number, dy: number): PageGrid 
 /**
  * Calibrate real-world gridline spacing by selecting two lines on the same axis and entering distanceM.
  * - rescaleAll = true (default): computes meters/pixel from the selected pair and rescales EVERY line on that axis proportionally.
- * - rescaleAll = false (adjacent pair only): sets exact span between those two lines and shifts subsequent offsets.
+ * - rescaleAll = false (adjacent pair only): sets exact span between those two lines and shifts subsequent offsets
+ *   (falls back to rescaling when the axis has no spacing yet).
  */
 export function calibrateGridPairDistance(
   grid: PageGrid,
@@ -332,7 +378,9 @@ export function calibrateGridPairDistance(
   const hi = Math.max(idxA, idxB);
   if (lo < 0 || hi >= lines.length || lo === hi) return grid;
 
-  if (!rescaleAll && hi - lo === 1) {
+  // an axis with no spacing yet (all offsets equal) can only be scaled from the picked pair
+  const calibrated = lines.some(l => l.offsetM !== lines[0].offsetM);
+  if (!rescaleAll && hi - lo === 1 && calibrated) {
     const oldSpan = Math.abs(lines[hi].offsetM - lines[lo].offsetM);
     const delta = distanceM - oldSpan;
     for (let i = hi; i < lines.length; i++) {
@@ -350,8 +398,8 @@ export function calibrateGridPairDistance(
   return axis === 'x' ? { ...grid, x: lines } : { ...grid, y: lines };
 }
 
-/** Build an editable PageGrid from an OCR SheetReading (using placed instances to map meters -> page pos). */
-export function seedPageGridFromReading(reading?: SheetReading): PageGrid | null {
+/** Fit the reading's grid offsets (m) to page positions from its placed instances; a map is null where it cannot be fitted. */
+function fitReadingGrid(reading?: SheetReading) {
   const gx = reading?.grid?.x || [];
   const gy = reading?.grid?.y || [];
   if (gx.length < 2 || gy.length < 2) return null;
@@ -387,21 +435,26 @@ export function seedPageGridFromReading(reading?: SheetReading): PageGrid | null
     if (Math.abs(a) < 1e-4) return null;
     return (offsetM: number) => a * offsetM + b;
   };
+  return { gx, gy, mapX: fitAxis(xPairs), mapY: fitAxis(yPairs) };
+}
 
+const gridFromMaps = (gx: { label: string; offset_m: number }[], gy: { label: string; offset_m: number }[], mapX: (m: number) => number, mapY: (m: number) => number): PageGrid => ({
+  x: gx.map(m => ({ label: m.label, pos: clamp01(mapX(m.offset_m)), offsetM: m.offset_m })).sort((a, b) => a.pos - b.pos),
+  y: gy.map(m => ({ label: m.label, pos: clamp01(mapY(m.offset_m)), offsetM: m.offset_m })).sort((a, b) => a.pos - b.pos),
+});
+
+/** Build an editable PageGrid from an OCR SheetReading (using placed instances to map meters -> page pos). */
+export function seedPageGridFromReading(reading?: SheetReading): PageGrid | null {
+  const fit = fitReadingGrid(reading);
+  if (!fit) return null;
+  // unfitted axis: spread its lines evenly so the user can drag them into place
   const fallbackMap = (arr: { offset_m: number }[]) => {
     const min = Math.min(...arr.map(a => a.offset_m));
     const max = Math.max(...arr.map(a => a.offset_m));
     const span = Math.max(1e-3, max - min);
     return (offsetM: number) => 0.18 + ((offsetM - min) / span) * 0.64;
   };
-
-  const mapX = fitAxis(xPairs) || fallbackMap(gx);
-  const mapY = fitAxis(yPairs) || fallbackMap(gy);
-
-  return {
-    x: gx.map(m => ({ label: m.label, pos: clamp01(mapX(m.offset_m)), offsetM: m.offset_m })).sort((a, b) => a.pos - b.pos),
-    y: gy.map(m => ({ label: m.label, pos: clamp01(mapY(m.offset_m)), offsetM: m.offset_m })).sort((a, b) => a.pos - b.pos),
-  };
+  return gridFromMaps(fit.gx, fit.gy, fit.mapX || fallbackMap(fit.gx), fit.mapY || fallbackMap(fit.gy));
 }
 
 /** Snap a normalized (x, y) click directly against an interactive PageGrid. */
@@ -456,9 +509,11 @@ export function applyGridSpansToMembers(
   members: ExtractedMember[],
   grid: PageGrid,
   page: number,
+  axis?: 'x' | 'y',
 ): { index: number; patch: Partial<ExtractedMember> }[] {
-  const xMap = new Map(grid.x.map(l => [l.label.toUpperCase(), l.offsetM]));
-  const yMap = new Map(grid.y.map(l => [l.label.toUpperCase(), l.offsetM]));
+  // only the calibrated axis: the other one may still hold no or stale spacing
+  const xMap = new Map(axis === 'y' ? [] : grid.x.map(l => [l.label.toUpperCase(), l.offsetM]));
+  const yMap = new Map(axis === 'x' ? [] : grid.y.map(l => [l.label.toUpperCase(), l.offsetM]));
   const updates: { index: number; patch: Partial<ExtractedMember> }[] = [];
 
   for (let i = 0; i < members.length; i++) {
@@ -507,86 +562,9 @@ export function snapPointToGrid(
   reading?: SheetReading,
   memberType?: string,
 ): GridSnapResult | null {
-  const gx = reading?.grid?.x || [];
-  const gy = reading?.grid?.y || [];
-  if (gx.length < 2 || gy.length < 2 || !reading?.instances?.length) return null;
-
-  const xByLabel = new Map(gx.map(m => [m.label.toUpperCase(), m.offset_m]));
-  const yByLabel = new Map(gy.map(m => [m.label.toUpperCase(), m.offset_m]));
-  const xPairs: [number, number][] = [];
-  const yPairs: [number, number][] = [];
-
-  for (const inst of reading.instances) {
-    if (!inst.box_2d || inst.box_2d.length !== 4 || !inst.from_grid) continue;
-    const cx = (inst.box_2d[1] + inst.box_2d[3]) / 2000;
-    const cy = (inst.box_2d[0] + inst.box_2d[2]) / 2000;
-    const parts = inst.from_grid.toUpperCase().split('/');
-    if (parts.length !== 2) continue;
-    if (!inst.to_grid || inst.to_grid === inst.from_grid) {
-      const xo = xByLabel.get(parts[0]) ?? xByLabel.get(parts[1]);
-      const yo = yByLabel.get(parts[1]) ?? yByLabel.get(parts[0]);
-      if (xo !== undefined) xPairs.push([xo, cx]);
-      if (yo !== undefined) yPairs.push([yo, cy]);
-    }
-  }
-
-  const fitAxis = (pairs: [number, number][]) => {
-    if (pairs.length < 2) return null;
-    let sx = 0, sy = 0, sxx = 0, sxy = 0;
-    for (const [m, p] of pairs) { sx += m; sy += p; sxx += m * m; sxy += m * p; }
-    const n = pairs.length;
-    const den = n * sxx - sx * sx;
-    if (Math.abs(den) < 1e-6) return null;
-    const a = (n * sxy - sx * sy) / den;
-    const b = (sy - a * sx) / n;
-    if (Math.abs(a) < 1e-4) return null;
-    return (offsetM: number) => a * offsetM + b;
-  };
-
-  const mapX = fitAxis(xPairs);
-  const mapY = fitAxis(yPairs);
-  if (!mapX || !mapY) return null;
-
-  const xs = gx.map(m => ({ ...m, px: mapX(m.offset_m) })).sort((a, b) => a.px - b.px);
-  const ys = gy.map(m => ({ ...m, py: mapY(m.offset_m) })).sort((a, b) => a.py - b.py);
-
-  const nearX = [...xs].sort((a, b) => Math.abs(a.px - point.x) - Math.abs(b.px - point.x))[0];
-  const nearY = [...ys].sort((a, b) => Math.abs(a.py - point.y) - Math.abs(b.py - point.y))[0];
-
-  // For beams clicked between two grid lines along one axis, snap to the span and compute length
-  if (memberType === 'BEAM') {
-    const dx = Math.abs(nearX.px - point.x);
-    const dy = Math.abs(nearY.py - point.y);
-    if (dy < 0.045 && dx >= 0.025) {
-      const i = xs.findIndex((m, k) => k < xs.length - 1 && point.x >= m.px && point.x <= xs[k + 1].px);
-      if (i >= 0) {
-        const a = xs[i], b = xs[i + 1];
-        return {
-          gridLocation: `${a.label}/${nearY.label}-${b.label}/${nearY.label}`,
-          x: (a.px + b.px) / 2,
-          y: nearY.py,
-          spanM: Number(Math.abs(b.offset_m - a.offset_m).toFixed(3)),
-        };
-      }
-    }
-    if (dx < 0.045 && dy >= 0.025) {
-      const j = ys.findIndex((m, k) => k < ys.length - 1 && point.y >= m.py && point.y <= ys[k + 1].py);
-      if (j >= 0) {
-        const a = ys[j], b = ys[j + 1];
-        return {
-          gridLocation: `${nearX.label}/${a.label}-${nearX.label}/${b.label}`,
-          x: nearX.px,
-          y: (a.py + b.py) / 2,
-          spanM: Number(Math.abs(b.offset_m - a.offset_m).toFixed(3)),
-        };
-      }
-    }
-  }
-
-  if (Math.hypot(nearX.px - point.x, nearY.py - point.y) <= 0.07) {
-    return { gridLocation: `${nearX.label}/${nearY.label}`, x: nearX.px, y: nearY.py };
-  }
-  return null;
+  const fit = fitReadingGrid(reading);
+  if (!fit?.mapX || !fit.mapY) return null;
+  return snapPointToPageGrid(point, gridFromMaps(fit.gx, fit.gy, fit.mapX, fit.mapY), memberType);
 }
 
 /** Create a new member instance placed by clicking on a 2D PDF plan at normalized (x, y) in [0..1]. */

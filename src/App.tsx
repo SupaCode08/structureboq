@@ -12,9 +12,9 @@ import { DocSourceContext } from './pdf/docContext';
 import type { PdfDoc } from './pdf/browserPipeline';
 import { ReviewWorkspace } from './components/ReviewWorkspace';
 import { ReadingLog, type ReadingLogData } from './components/ReadingLog';
-import { logEntryFor, addEntry, undoEntry, latestUndoable, readingSignature, type ReviewLogEntry } from './engine/reviewLog';
+import { logEntryFor, addEntry, undoEntry, latestUndoable, readingSignature, savedReviewState, type ReviewLogEntry } from './engine/reviewLog';
 import { indexedDbStore } from './pdf/pageCache';
-import { base64ToBytes, bytesToBase64, cloneFloorMembers, DEFAULT_PRIVATE_PRICING, evaluateProjectQa, parseProjectArchive, type ProjectArchive, type ProjectBackup, seedPageGridFromReading, serializeProjectArchive, type PageGrid, type PageGridMap, type PrivatePricingConfig } from './engine/projectTools';
+import { base64ToBytes, bytesToBase64, cloneFloorMembers, DEFAULT_PRIVATE_PRICING, evaluateProjectQa, parseProjectArchive, type ProjectArchive, type ProjectBackup, seedPageGridFromReading, serializeProjectArchive, unusedBackupPdfs, type PageGrid, type PageGridMap, type PrivatePricingConfig } from './engine/projectTools';
 import { buildPinnedPdfBlob } from './export/pinnedPdf';
 import { BoqComparison, type BoqState, type DatasetInfo } from './components/BoqComparison';
 import { UploadSection } from './components/UploadSection';
@@ -47,6 +47,8 @@ const MAX_EMBED_PDF = 20 * 1024 * 1024;
 /** last work in this browser (null where IndexedDB is unavailable); one record, key 'last' */
 const backupStore = indexedDbStore<ProjectBackup>('structboq-backup', 'projects');
 const BACKUP_SLOTS = ['last', 'previous'];
+// the drawing is kept once per file here, not copied into every 2 s backup record
+const backupPdfStore = indexedDbStore<Uint8Array>('structboq-backup-pdf', 'pdfs');
 import type { Language } from './utils/translations';
 import { swapDoc as swapSlot, destroyOnError } from './pdf/docLifecycle';
 import { CheckCircle2, XCircle, Info, X, ClipboardCheck } from 'lucide-react';
@@ -99,6 +101,8 @@ export default function App() {
   const stamp = <T,>(x: T): T => ({ ...x, by: reviewer.trim() || undefined, revision });
   /** storage key + the reading the saved review was made on */
   const reviewStore = useRef<{ key: string; base: string } | null>(null);
+  /** the last opened drawing had a review of an earlier reading, now in the 'previous' backup */
+  const staleReview = useRef(false);
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -139,7 +143,7 @@ export default function App() {
 
   /** What the automatic reading produced — a saved review only applies to the same reading. */
   /** Restores reviewer edits, decisions and their history saved for the same drawing in this browser. */
-  const restoreReview = (name: string, members: ExtractedMember[]): { members: ExtractedMember[]; log: ReviewLogEntry[] } => {
+  const restoreReview = (name: string, members: ExtractedMember[]): { members: ExtractedMember[]; log: ReviewLogEntry[]; stale?: boolean } => {
     const key = `structboq_review2::${name}`;
     const base = readingSignature(members);
     reviewStore.current = { key, base };
@@ -147,7 +151,18 @@ export default function App() {
       const raw = localStorage.getItem(key);
       if (!raw) return { members, log: [] };
       const saved = JSON.parse(raw);
-      return saved.base === base ? { members: saved.members, log: saved.log || [] } : { members, log: [] };
+      const state = savedReviewState(saved, members);
+      if (state === 'same') return { members: saved.members, log: saved.log || [] };
+      // a review of an earlier reading of this drawing: the next save overwrites its key, so it goes to the 'previous' backup first
+      if (state === 'stale' && backupStore && saved.members?.length) {
+        backupPdf().then(pdf => backupStore.put('previous', {
+          savedAt: new Date().toISOString(), projectName: `${name.split('#')[0]} (ผลตรวจทานของผลอ่านรุ่นก่อน)`, memberCount: saved.members.length,
+          raw: serializeProjectArchive({ projectName: name.split('#')[0], members: saved.members, reviewLog: saved.log || [] }),
+          ...pdf,
+        })).then(refreshBackupInfo).catch(() => {});
+        return { members, log: [], stale: true };
+      }
+      return { members, log: [] };
     } catch {
       return { members, log: [] };
     }
@@ -178,6 +193,7 @@ export default function App() {
     const restored0 = restoreReview(data.reviewKey || data.fileName || label, members0);
     const members = restored0.members;
     setReviewLog(restored0.log);
+    staleReview.current = !!restored0.stale;
     const effectiveSpecs = data.audit?.material_specs
       ? normalizeMaterialSpecs({ ...DEFAULT_MATERIAL_SPECS, ...data.audit.material_specs })
       : DEFAULT_MATERIAL_SPECS;
@@ -216,10 +232,10 @@ export default function App() {
   };
 
   /** Runs the in-browser pipeline on a loaded PDF and shows the result. */
-  const processPdf = async (doc: PdfDoc, fileName: string, opts: { pages?: string; cachedOcr?: any[]; cachedBoqOcr?: any[]; boqVariant?: string; datasetName?: string; footingVariant?: string; reviewKey?: string; abortSignal?: AbortSignal }) => {
+  const processPdf = async (doc: PdfDoc, fileName: string, opts: { pages?: string; cachedOcr?: any[]; cachedBoqOcr?: any[]; boqVariant?: string; datasetName?: string; footingVariant?: string; reviewKey?: string; abortSignal?: AbortSignal; roiPages?: number[] }) => {
     const key = `${fileName}:${Date.now()}`;
     // the shown document changes only once this file was read: a failed read leaves the previous file on screen
-    const out = await destroyOnError(doc, async () => (await pipeline()).extractInBrowser(doc, fileName, { pages: opts.pages, cachedOcr: opts.cachedOcr, cachedBoqOcr: opts.cachedBoqOcr, footingVariant: opts.footingVariant, fileSha: drawingRef.current?.sha256, abortSignal: opts.abortSignal }, (message, frac) => { if (!opts.abortSignal?.aborted) setProgress({ message, frac }); }));
+    const out = await destroyOnError(doc, async () => (await pipeline()).extractInBrowser(doc, fileName, { pages: opts.pages, cachedOcr: opts.cachedOcr, cachedBoqOcr: opts.cachedBoqOcr, footingVariant: opts.footingVariant, fileSha: drawingRef.current?.sha256, abortSignal: opts.abortSignal, roiPages: opts.roiPages }, (message, frac) => { if (!opts.abortSignal?.aborted) setProgress({ message, frac }); }));
     swapDoc(drawingDoc, { doc, key });
     if (out.boq) swapDoc(boqDoc, { doc, key });
     const readPages = new Set(out.readings.map(r => r.page));
@@ -244,9 +260,12 @@ export default function App() {
     }, fileName);
   };
 
+  /** Opening another drawing replaces the open work; ask once the user has reviewed something. */
+  const keepOpenWork = () => reviewLog.length > 0 && !window.confirm(`เปิดงานใหม่แทนงานที่เปิดอยู่ "${currentProject.projectName || ''}" (ตรวจทานแล้ว ${reviewLog.length} รายการ)? งานเดิมเก็บไว้ที่สำเนาสำรอง (ก่อนหน้า)`);
+
   const handleLoadDataset = async (id: string) => {
     const ds: any = datasets.find(d => d.id === id);
-    if (!ds) return;
+    if (!ds || keepOpenWork()) return;
     setLoadingDatasetId(id);
     drawingRef.current = null;
     try {
@@ -262,7 +281,7 @@ export default function App() {
       const doc = await loadPdf(pdfBuf);
       const { result, restored } = await processPdf(doc, ds.pdf.split('/').pop(), { cachedOcr: ocr.pages, cachedBoqOcr: boqOcr?.pages, boqVariant: ds.boqVariant, datasetName: ds.name, footingVariant: ds.footingVariant });
       setNotification({
-        message: `${ds.name.split(' — ')[0]}: ${result.totalItemsCount} รายการ · รอตรวจ ${result.needsReviewCount}${restored ? ' · กู้คืนผลตรวจทานเดิม' : ''}`,
+        message: `${ds.name.split(' — ')[0]}: ${result.totalItemsCount} รายการ · รอตรวจ ${result.needsReviewCount}${restored ? ' · กู้คืนผลตรวจทานเดิม' : ''}${staleReview.current ? ' · ผลอ่านเปลี่ยนจากครั้งก่อน: ผลตรวจทานเดิมเก็บไว้ที่สำเนาสำรอง (ก่อนหน้า)' : ''}`,
         type: 'success',
       });
     } catch (err) {
@@ -365,6 +384,7 @@ export default function App() {
 
   // Switch to another preloaded sample
   const handleSelectSample = (sample: SampleProject) => {
+    if (keepOpenWork()) return;
     setSelectedSampleId(sample.id);
     setReadingLog(null);
     setReviewLog([]);
@@ -456,7 +476,26 @@ export default function App() {
   };
 
   // Upload of PDF or DXF — read entirely in the browser
-  const handleFileUpload = async (file: File, pages?: string, selection?: PageSelection) => {
+  /** optional step before reading: find the bubble grid of each chosen page (no OCR), show it, and let the user OCR only inside it */
+  const askRoiPages = async (doc: PdfDoc, pages: string | undefined, signal: AbortSignal): Promise<number[]> => {
+    const { parsePageSpec, detectPageGridInBrowser } = await pipeline();
+    const list = parsePageSpec(pages, doc.numPages) ?? Array.from({ length: doc.numPages }, (_, i) => i + 1);
+    const lines: string[] = [], found: number[] = [];
+    for (const [i, p] of list.entries()) {
+      if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+      setProgress({ message: `ตรวจกริดหน้า ${p} (${i + 1}/${list.length})…`, frac: 0.05 + 0.1 * (i / list.length) });
+      const g = await detectPageGridInBrowser(doc, p);
+      const label = (ls: string[]) => ls.map(l => l || '?').join(',');
+      if (!('reason' in g)) found.push(p);
+      lines.push('reason' in g ? `หน้า ${p}: ไม่พบกริด (${g.reason}) → อ่านเต็มหน้า`
+        : `หน้า ${p}: กริด ${g.x.length}×${g.y.length} เส้น · ${label(g.labels.x)} / ${label(g.labels.y)}`);
+    }
+    const ok = window.confirm(`ผลตรวจกริด (ป้ายที่อ่านไม่ออกแสดงเป็น ?)\n\n${lines.join('\n')}\n\nตกลง = OCR เฉพาะในกรอบกริด (เร็วขึ้น แต่หมายเหตุนอกกรอบและกรอบชื่อแบบด้านข้างจะไม่ถูกอ่าน) · ยกเลิก = อ่านเต็มหน้าตามปกติ`);
+    return ok ? found : [];
+  };
+
+  const handleFileUpload = async (file: File, pages?: string, selection?: PageSelection, trackGrid = false) => {
+    if (keepOpenWork()) return;
     setIsProcessing(true);
     setNotification(null);
     const ac = new AbortController();
@@ -501,15 +540,15 @@ export default function App() {
         drawingPdfBytes.current = { name: file.name, bytes: new Uint8Array(rawBuf.slice(0)) };
         saveFileHandle.current = null;
         const doc = await loadPdf(rawBuf);
-
-        outcome = await processPdf(doc, file.name, { pages, reviewKey, abortSignal: ac.signal });
+        const roiPages = trackGrid ? await askRoiPages(doc, pages, ac.signal) : undefined;
+        outcome = await processPdf(doc, file.name, { pages, reviewKey, abortSignal: ac.signal, roiPages });
         foundBoq = !!boqDoc.current && boqDoc.current.doc === doc;
       }
       finished = true;
       const { result, restored } = outcome;
       setRevision(rev);
       setNotification({
-        message: `${file.name}: ${result.totalItemsCount} รายการ · รอตรวจ ${result.needsReviewCount}${foundBoq ? ' · พบ BOQ ปร.4 ในไฟล์' : ''}${restored ? ' · กู้คืนผลตรวจทานเดิม' : ''}`,
+        message: `${file.name}: ${result.totalItemsCount} รายการ · รอตรวจ ${result.needsReviewCount}${foundBoq ? ' · พบ BOQ ปร.4 ในไฟล์' : ''}${restored ? ' · กู้คืนผลตรวจทานเดิม' : ''}${staleReview.current ? ' · ผลอ่านเปลี่ยนจากครั้งก่อน: ผลตรวจทานเดิมเก็บไว้ที่สำเนาสำรอง (ก่อนหน้า)' : ''}`,
         type: result.totalItemsCount ? 'success' : 'info',
       });
     } catch (err) {
@@ -590,20 +629,38 @@ export default function App() {
       .catch(() => {});
   };
   useEffect(refreshBackupInfo, []);
+  /** Store the open drawing in the backup PDF store once (per loaded file) and give the record's pointer to it. */
+  const storedPdf = useRef<{ bytes: Uint8Array; key: string } | null>(null);
+  const backupPdf = async (): Promise<Pick<ProjectBackup, 'pdfFileName' | 'pdfKey'>> => {
+    const pdf = embeddablePdf();
+    if (!pdf || !backupPdfStore) return {};
+    if (storedPdf.current?.bytes !== pdf.bytes) {
+      const key = `${Date.now()}:${pdf.name}`;
+      await backupPdfStore.put(key, pdf.bytes);
+      storedPdf.current = { bytes: pdf.bytes, key };
+    }
+    return { pdfFileName: pdf.name, pdfKey: storedPdf.current.key };
+  };
+  const pruneBackupPdfs = async () => {
+    if (!backupStore || !backupPdfStore) return;
+    const backups = await Promise.all(BACKUP_SLOTS.map(s => backupStore.get(s)));
+    for (const k of unusedBackupPdfs(backups, await backupPdfStore.keys())) await backupPdfStore.delete(k);
+  };
   useEffect(() => {
     if (!activeMembers.length || !backupStore) return;
     const t = setTimeout(() => {
-      const pdf = embeddablePdf();
-      const rec: ProjectBackup = {
+      const base = {
         savedAt: new Date().toISOString(),
         projectName: currentProject.projectName || 'structboq',
         memberCount: activeMembers.length,
         raw: serializeProjectArchive(archiveData()),
-        ...(pdf ? { pdfFileName: pdf.name, pdfBytes: pdf.bytes } : {}),
       };
-      backupStore.get('last')
+      let rec: ProjectBackup;
+      backupPdf()
+        .then(pdf => { rec = { ...base, ...pdf }; return backupStore.get('last'); })
         .then(old => (old && old.projectName !== rec.projectName ? backupStore.put('previous', old) : undefined))
         .then(() => backupStore.put('last', rec))
+        .then(pruneBackupPdfs)
         .then(refreshBackupInfo)
         .catch(() => { /* storage full or blocked: Ctrl+S still saves a file */ });
     }, 2000);
@@ -631,6 +688,7 @@ export default function App() {
   });
 
   const handleImportProject = async (file: File) => {
+    if (keepOpenWork()) return;
     try {
       await openArchive(parseProjectArchive(await file.text()), file.name);
     } catch (err) {
@@ -643,7 +701,8 @@ export default function App() {
       const b = await backupStore?.get(slot);
       if (!b) return;
       if (activeMembers.length > 0 && !window.confirm(`แทนที่งานที่เปิดอยู่ด้วยสำเนาสำรอง "${b.projectName}" (${new Date(b.savedAt).toLocaleString('th-TH')})?`)) return;
-      await openArchive(parseProjectArchive(b.raw), b.pdfFileName || b.projectName, b.pdfBytes);
+      const pdfBytes = b.pdfBytes ?? (b.pdfKey ? await backupPdfStore?.get(b.pdfKey) : undefined);
+      await openArchive(parseProjectArchive(b.raw), b.pdfFileName || b.projectName, pdfBytes);
     } catch (err) {
       setNotification({ message: 'กู้คืนสำเนาสำรองไม่สำเร็จ: ' + (err as Error).message, type: 'error' });
     }

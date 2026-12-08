@@ -5,6 +5,8 @@ import {
   computeProject,
   normalizeDimension,
   DEFAULT_MATERIAL_SPECS,
+  DEFAULT_FACTOR_F_PARAMS,
+  computeFactorFMultiplier,
 } from './qsEngine.ts';
 import type { ExtractedMember, Provenance } from './qsEngine.ts';
 
@@ -39,6 +41,7 @@ test('Quantity Engine: unit normalization for mm, cm, m', () => {
   assert.equal(normalizeDimension(50, 'cm'), 0.50);
   assert.equal(normalizeDimension(200), 0.20);
   assert.equal(normalizeDimension(0.20), 0.20);
+  assert.equal(normalizeDimension(60, 'm'), 60, 'a 60 m wall declared in metres stays 60 m');
 });
 
 test('Quantity Engine: column joint intersection deduction', () => {
@@ -1090,4 +1093,12 @@ test('FOOTING topMatRebar and SLAB tempRebar add reinforcement cleanly', () => {
     slabType: 'CAST_IN_PLACE', bottomRebar: 'RB9@0.20', tempRebar: 'RB6@0.25',
   }, 1);
   assert.ok((sTemp.rebarWeightKg || 0) > (sBase.rebarWeightKg || 0));
+});
+
+test('Factor F: estimate from percentages, table value overrides it', () => {
+  // (1 + (11.5 + 5.5 + 3)/100) × 1.07 = 1.284
+  assert.equal(computeFactorFMultiplier(DEFAULT_FACTOR_F_PARAMS), 1.284);
+  assert.equal(computeFactorFMultiplier({ ...DEFAULT_FACTOR_F_PARAMS, advancePaymentPct: 15, retentionPct: 10 }), 1.284);
+  assert.equal(computeFactorFMultiplier({ ...DEFAULT_FACTOR_F_PARAMS, manualF: 1.2763 }), 1.2763);
+  assert.equal(computeFactorFMultiplier({ ...DEFAULT_FACTOR_F_PARAMS, manualF: 0 }), 1.284);
 });

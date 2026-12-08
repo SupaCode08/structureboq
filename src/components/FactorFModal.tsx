@@ -75,13 +75,13 @@ export const FactorFModal: React.FC<FactorFModalProps> = ({
             </div>
             <div>
               <h3 className="font-bold text-lg flex items-center gap-2">
-                ตั้งค่าตัวคูณ Factor F (กรมบัญชีกลาง)
+                ตั้งค่าตัวคูณ Factor F
                 <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-200 border border-blue-400/30">
                   แบบ ปร.5
                 </span>
               </h3>
               <p className="text-xs text-slate-300">
-                ตาราง Factor F งานอาคาร มาตรฐานการคำนวณราคากลางงานก่อสร้างภาครัฐ
+                ค่าประมาณจากสูตร ไม่ใช่ตาราง Factor F กรมบัญชีกลาง — ถ้าเปิดตารางแล้ว ให้กรอกค่า F จากตารางด้านล่าง
               </p>
             </div>
           </div>
@@ -192,11 +192,27 @@ export const FactorFModal: React.FC<FactorFModalProps> = ({
           <div className="flex items-start gap-3 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs leading-relaxed">
             <Info className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
             <div>
-              สูตรคำนวณมาตรฐาน: <span className="font-mono font-bold">Factor F = [1 + (ค่าอำนวยการ + กำไร + ดอกเบี้ย × 0.5) / 100] × [1 + VAT / 100]</span>
+              สูตรประมาณ (ไม่ใช่ตารางทางการ): <span className="font-mono font-bold">Factor F = [1 + (ค่าอำนวยการ + กำไร + ดอกเบี้ย × 0.5) / 100] × [1 + VAT / 100]</span>
+              <br />
+              เงินล่วงหน้าจ่ายและเงินประกันผลงานไม่มีผลต่อสูตรนี้ (ใช้เลือกช่องในตารางทางการ) — บันทึกไว้ในรายงานเท่านั้น
               <br />
               ส่วนเพิ่มค่าดำเนินการ ค่าความเสี่ยง และภาษี = <span className="font-bold text-amber-800">฿{markupAmount.toLocaleString('th-TH', { minimumFractionDigits: 2 })}</span>
             </div>
           </div>
+
+          {/* F read from the official table overrides the estimate */}
+          <label className="flex items-center justify-between gap-3 text-xs font-semibold text-slate-700">
+            <span>ค่า F จากตารางกรมบัญชีกลาง (เว้นว่าง = ใช้ค่าประมาณจากสูตร)</span>
+            <input
+              type="number"
+              step="0.0001"
+              min="0"
+              aria-label="ค่า Factor F จากตารางกรมบัญชีกลาง"
+              value={params.manualF ?? ''}
+              onChange={(e) => setParams({ ...params, manualF: e.target.value === '' ? undefined : Number(e.target.value) })}
+              className="w-28 px-2 py-1 border border-slate-300 rounded-lg font-mono text-right"
+            />
+          </label>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
             {/* Advance Payment */}
@@ -339,7 +355,7 @@ export const FactorFModal: React.FC<FactorFModalProps> = ({
             className="inline-flex items-center gap-1.5 text-xs text-slate-500 hover:text-slate-800 font-medium py-1.5 px-3 rounded-lg hover:bg-slate-200/60 transition-colors"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            รีเซ็ตค่ามาตรฐาน (Standard 1.3054)
+            รีเซ็ตเป็นค่าเริ่มต้น (F ประมาณ {computeFactorFMultiplier()})
           </button>
           <div className="flex items-center gap-2">
             <button

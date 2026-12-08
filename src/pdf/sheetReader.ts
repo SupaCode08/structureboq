@@ -116,6 +116,41 @@ const cx = (w: OcrWord) => (w.x0 + w.x1) / 2;
 const cy = (w: OcrWord) => (w.y0 + w.y1) / 2;
 const box = (w: OcrWord) => [w.y0 * 1000, w.x0 * 1000, w.y1 * 1000, w.x1 * 1000].map(v => Math.round(v));
 
+/** OCR splits one label "C1,F(0.90x0.90x0.30)" into touching words: the whole label is w joined with them until its brackets close */
+export function labelExtent(words: OcrWord[], w: OcrWord): OcrWord {
+  let b = w;
+  const open = (t: string) => (t.match(/\(/g) || []).length - (t.match(/\)/g) || []).length;
+  const next = (side: 1 | -1) => {
+    const h = b.y1 - b.y0;
+    return words.find(o => o !== w && o.vertical === w.vertical && !/\s/.test(o.text)
+      && Math.min(o.y1, b.y1) - Math.max(o.y0, b.y0) > 0.5 * h
+      && (side > 0 ? o.x0 - b.x1 : b.x0 - o.x1) > -0.2 * h && (side > 0 ? o.x0 - b.x1 : b.x0 - o.x1) < 0.4 * h);
+  };
+  for (let k = 0; k < 3; k++) {
+    const side = open(b.text) > 0 ? 1 : open(b.text) < 0 ? -1 : 0;
+    const o = side && !w.vertical ? next(side) : undefined;
+    if (!o) break;
+    b = { ...b, text: side > 0 ? b.text + o.text : o.text + b.text, x0: Math.min(b.x0, o.x0), y0: Math.min(b.y0, o.y0), x1: Math.max(b.x1, o.x1), y1: Math.max(b.y1, o.y1) };
+  }
+  return b;
+}
+
+/**
+ * OCR read only part of a footing name ("C1,F(0.90x0.90x0", the ".30)" lost): the box also covers the characters
+ * the completed name says are missing, at the read word's character width.
+ * shortcut: width is estimated from the read characters, display only; read the ink if boxes must be exact.
+ */
+export function footingLabelBox(b: OcrWord, footingTag: string): OcrWord {
+  const piece = b.text.toUpperCase().split(',').pop()!;
+  const written = `F(${footingTag.replace(/^F\(?|\)$/g, '')})`;
+  const missing = written.length - piece.length;
+  if (missing <= 0 || b.vertical || !b.text.length) return b;
+  const cw = (b.x1 - b.x0) / b.text.length;
+  if (written.startsWith(piece)) return { ...b, x1: b.x1 + missing * cw };
+  if (written.endsWith(piece)) return { ...b, x0: b.x0 - missing * cw };
+  return b;
+}
+
 /** pile note "ขนาด 0.15x0.15x6.00 ม." under "เสาเข็ม … จำนวน N ต้น" */
 const PILE_SPEC = /(\d\.\d{2})X(\d\.\d{2})X(\d{1,2}(?:\.\d{1,2})?)$/;
 
@@ -927,6 +962,27 @@ export function footingSections(hsegs: [number, number, number][], kx: number, k
   return out;
 }
 
+/**
+ * Slab thickness drawn to scale when no number is written: the longest horizontal line in the detail
+ * is a slab face; the long lines stacked with it (faces and bars, each ≤ 0.25 m apart) span the slab.
+ */
+export function slabThickness(hsegs: [number, number, number][] | undefined, region: [number, number, number, number], kx: number, ky: number) {
+  const span = (s: [number, number, number]) => s[2] - s[0];
+  const inside = (hsegs || []).map(s => [Math.min(s[0], s[2]), s[1], Math.max(s[0], s[2])] as [number, number, number])
+    .filter(s => span(s) / kx >= 0.5 && (s[0] + s[2]) / 2 > region[0] && (s[0] + s[2]) / 2 < region[2] && s[1] > region[1] && s[1] < region[3]);
+  if (inside.length < 2) return null;
+  const face = inside.reduce((m, s) => (span(s) > span(m) ? s : m));
+  const stack = inside.filter(s => (Math.min(s[2], face[2]) - Math.max(s[0], face[0])) / kx >= 0.5).sort((a, b) => a[1] - b[1]);
+  let lo = stack.indexOf(face), hi = lo;
+  while (lo > 0 && (stack[lo][1] - stack[lo - 1][1]) / ky <= 0.25) lo--;
+  while (hi < stack.length - 1 && (stack[hi + 1][1] - stack[hi][1]) / ky <= 0.25) hi++;
+  const [top, bot] = [stack[lo][1], stack[hi][1]], inner = stack.slice(lo + 1, hi);
+  // the lines between the faces must be bars near a face; a line mid-depth means layers (slab on sand/lean) and no clear slab
+  if (!inner.length || inner.some(s => Math.min(s[1] - top, bot - s[1]) / ky > 0.05)) return null;
+  const t = Math.round((bot - top) / ky / 0.005) * 0.005;
+  return t >= 0.05 && t <= 0.25 ? Number(t.toFixed(3)) : null;
+}
+
 const round3 = (v: number) => Number(v.toFixed(3));
 
 /**
@@ -1152,7 +1208,9 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
       : p.words;
     return words.map(w => {
       const parts = splitTags(w.text, vocab).filter(t => vocab.has(t.tag) || FOOTING_SIZE.test(t.tag));
-      return { w, parts: parts.length === 1 && /^[A-Z]'?$/.test(parts[0].tag) && inCircle(p, w) ? [] : parts };
+      const joined = labelExtent(words, w);
+      const cut = joined === w && parts.find(t => t.repaired && FOOTING_SIZE.test(t.tag));
+      return { w, b: cut ? footingLabelBox(w, cut.tag) : joined, parts: parts.length === 1 && /^[A-Z]'?$/.test(parts[0].tag) && inCircle(p, w) ? [] : parts };
     }).filter(x => x.parts.length);
   };
   const planTagsOf = (tw: ReturnType<typeof tagWordsOf>) => tw.filter(t => t.parts.some(q => /^(GB|B|RB|TB|F|S\d|SP|GS)/.test(q.tag)));
@@ -1282,9 +1340,9 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
         });
         const tolX = 0.6 * pl.xChain.scale, tolY = 0.6 * pl.yChain.scale;
         if (isSteel) return;
-        for (const { w, parts } of inside) {
+        for (const { w, b, parts } of inside) {
           const conf = Math.min(0.9, (w.conf || 80) / 100) * (parts.some(p => p.repaired) ? 0.85 : 1) * (gridFromReference ? 0.9 : 1);
-          const base = { box_2d: box(w), plan_title: title, level, confidence: Number(conf.toFixed(2)) };
+          const base = { box_2d: box(b), plan_title: title, level, confidence: Number(conf.toFixed(2)) };
           const x = cx(w), y = cy(w);
           if (parts.some(q => /^[FC]/.test(q.tag))) {
             const hasFooting = parts.some(q => /^F/.test(q.tag));
@@ -1316,7 +1374,11 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
               if (!inInterior) continue;
               const i = spanIndex(pl.xs, x), j = spanIndex(pl.ys, y);
               if (i >= 0 && j >= 0 && i < pl.xs.length - 1 && j < pl.ys.length - 1) {
-                instances.push({ ...base, tag, member_type: 'SLAB', from_grid: `${yLab[j]}/${xLab[i]}`, to_grid: `${yLab[j + 1]}/${xLab[i + 1]}` });
+                const from_grid = `${yLab[j]}/${xLab[i]}`, to_grid = `${yLab[j + 1]}/${xLab[i + 1]}`;
+                // the same slab named twice in one bay is that bay split by an inner beam: its panels add up to the bay once
+                if (!instances.some(o => o.member_type === 'SLAB' && o.tag === tag && o.from_grid === from_grid && o.to_grid === to_grid && o.plan_title === title)) {
+                  instances.push({ ...base, tag, member_type: 'SLAB', from_grid, to_grid });
+                }
               }
             } else if (/^ST\d/.test(tag)) {
               continue;
@@ -1382,7 +1444,9 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
           for (const c of pl.columns) {
             const i = nearestIndex(pl.xs, c.x), j = nearestIndex(pl.ys, c.y);
             const at = `${yLab[j]}/${xLab[i]}`;
-            if (instances.some(o => o.member_type === 'COLUMN' && o.from_grid === at && o.level === level)) continue;
+            const named = instances.findIndex(o => o.member_type === 'COLUMN' && o.from_grid === at && o.level === level);
+            // a named column is boxed on its drawn section, not on its name label
+            if (named >= 0) { if (!instances[named].box_src) instances[named] = { ...instances[named], box_2d: [c.r[1], c.r[0], c.r[3], c.r[2]].map(v => Math.round(v * 1000)), box_src: 'shape' }; continue; }
             instances.push({
               tag: 'C?', member_type: 'COLUMN', from_grid: at, plan_title: title, level, confidence: 0.8,
               box_2d: [c.r[1], c.r[0], c.r[3], c.r[2]].map(v => Math.round(v * 1000)), box_src: 'shape',
@@ -1395,9 +1459,11 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
           const squares = [...(p.rects || []), ...lineBoxes].filter(r => {
             const w = (r[2] - r[0]) / kx, h = (r[3] - r[1]) / ky;
             return w >= 0.12 && w <= 0.6 && Math.abs(w - h) < 0.03;
-          }).map(r => ({ x: (r[0] + r[2]) / 2, y: (r[1] + r[3]) / 2 }));
-          const colAt = (x: number, y: number) => squares.some(c => Math.abs(c.x - x) < 0.15 * kx && Math.abs(c.y - y) < 0.15 * ky);
-          const withCol = pl.xs.flatMap(x => pl.ys.filter(y => colAt(x, y))).length;
+          });
+          const squareAt = (x: number, y: number) => squares.find(r => Math.abs((r[0] + r[2]) / 2 - x) < 0.15 * kx && Math.abs((r[1] + r[3]) / 2 - y) < 0.15 * ky);
+          const shapeBox = (r: number[]) => [r[1], r[0], r[3], r[2]].map(v => Math.round(v * 1000));
+          const withCol = pl.xs.flatMap(x => pl.ys.filter(y => squareAt(x, y))).length;
+          const colAtGrid = (at: string) => instances.some(o => o.from_grid === at && (o.plan_title === title || !title) && o.tag.split(',').some(t => /^C/.test(t)));
           if (withCol >= 3) {
             for (let k = instances.length - 1; k >= 0; k--) {
               const o = instances[k];
@@ -1405,14 +1471,17 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
               const [row, col] = o.from_grid.split('/');
               const x = pl.xs[xLab.indexOf(col)], y = pl.ys[yLab.indexOf(row)];
               if (x === undefined || y === undefined) continue;
-              if (!colAt(x, y)) instances.splice(k, 1);
+              const sq = squareAt(x, y);
+              // the column is the square drawn at the crossing; its name label only says which column
+              if (sq) instances[k] = { ...o, box_2d: shapeBox(sq), box_src: 'shape' };
+              else instances.splice(k, 1);
             }
           }
           if (withCol >= 3) for (let i = 0; i < pl.xs.length; i++) for (let j = 0; j < pl.ys.length; j++) {
             const at = `${yLab[j]}/${xLab[i]}`;
-            if (!colAt(pl.xs[i], pl.ys[j]) || instances.some(o => o.from_grid === at && (o.plan_title === title || !title) && o.tag.split(',').some(t => /^C/.test(t)))) continue;
-            const sq = [...(p.rects || []), ...lineBoxes].find(r => Math.abs((r[0] + r[2]) / 2 - pl.xs[i]) < 0.15 * kx && Math.abs((r[1] + r[3]) / 2 - pl.ys[j]) < 0.15 * ky)!;
-            instances.push({ tag: 'C?', member_type: 'COLUMN', from_grid: at, plan_title: title, level, confidence: 0.6, box_2d: [sq[1], sq[0], sq[3], sq[2]].map(v => Math.round(v * 1000)), box_src: 'shape' });
+            const sq = squareAt(pl.xs[i], pl.ys[j]);
+            if (!sq || colAtGrid(at)) continue;
+            instances.push({ tag: 'C?', member_type: 'COLUMN', from_grid: at, plan_title: title, level, confidence: 0.6, box_2d: shapeBox(sq), box_src: 'shape' });
           }
           const fden = planDen(p, pl.region, den);
           const boxes = (fden ? [...(p.rects || []), ...lineBoxes] : []).map(r => ({ r, g: measured(r, p, fden!) }))
@@ -1634,6 +1703,13 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
       } else if (type === 'SLAB') {
         const t = [...hNums, ...vNums].map(n => n.v).find(v => v >= 0.05 && v <= 0.25);
         sec.thickness_m = t ?? null;
+        const slDen = t == null ? localDen(p, w, den) : undefined;
+        const drawnT = slDen && slDen <= 30 ? slabThickness(p.hsegs, [x - 0.2, y - reach, x + 0.2, y - 0.004], unitsPerMetre(slDen, p.width), unitsPerMetre(slDen, p.height)) : null;
+        if (drawnT) {
+          sec.thickness_m = drawnT;
+          sec.measured_fields = [...new Set([...(sec.measured_fields || []), 'thickness'])];
+          sec.evidence = `${sec.evidence} (ไม่มีตัวเลขความหนา — วัดจากรูปตัดพื้น 1:${slDen} ≈ ${drawnT} ม.)`;
+        }
         const layers = spaced.sort((a, b) => cy(a.words[0]) - cy(b.words[0])).map(ph => formatBar(ph.note, setGrades));
         if (layers.length >= 2) { sec.top_rebar = layers[0]; sec.bottom_rebar = layers[layers.length - 1]; }
         else if (layers.length === 1) { if (/^GS/.test(first)) sec.top_rebar = layers[0]; else sec.bottom_rebar = layers[0]; }

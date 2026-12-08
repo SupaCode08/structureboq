@@ -11,7 +11,8 @@ import {
   createDefaultPageGrid,
   createPlacedMember,
   DEFAULT_PRIVATE_PRICING,
-  detectBubblePositionsFromProfile,
+  detectBubblesInCrop,
+  snapToDrawnLine,
   evaluateProjectQa,
   listMemberLevels,
   mergeDetectedGridAxis,
@@ -19,6 +20,7 @@ import {
   serializeProjectArchive,
   shiftPageGrid,
   snapPointToGrid,
+  unusedBackupPdfs,
   snapPointToPageGrid,
 } from './projectTools.ts';
 import { buildPdfFromJpegs } from '../export/pinnedPdf.ts';
@@ -161,7 +163,10 @@ test('bytesToBase64/base64ToBytes roundtrip and buildPdfFromJpegs emits valid PD
 });
 
 test('per-page gridline calibration (2-line distance), shift, copy isolation, snap, and beam sync', () => {
-  const g1 = createDefaultPageGrid(); // x: 1@0.25(0m), 2@0.50(3m), 3@0.75(6m)
+  const g0 = createDefaultPageGrid();
+  assert.ok([...g0.x, ...g0.y].every(l => l.offsetM === 0)); // no guessed spacing
+  // already calibrated: x: 1@0.25(0m), 2@0.50(3m), 3@0.75(6m)
+  const g1 = { x: g0.x.map((l, i) => ({ ...l, offsetM: 3 * i })), y: g0.y.map((l, i) => ({ ...l, offsetM: 3 * i })) };
   // Default proportional rescale: setting 1-2 = 4.5m rescales 2-3 proportionally to 4.5m too (total = 9.0m)
   const calAdj = calibrateGridPairDistance(g1, 'x', 0, 1, 4.5);
   assert.equal(calAdj.x[0].offsetM, 0);
@@ -201,22 +206,8 @@ test('per-page gridline calibration (2-line distance), shift, copy isolation, sn
   assert.equal(updates[0].patch.length, 4.5);
 });
 
-test('bubble crop detector finds 3 grid bubbles from 1D ink profile and merges X/Y axes independently', () => {
-  const profile = new Array<number>(100).fill(0);
-  // Simulate 3 hollow circle bubbles around index 10, 50, 90
-  for (const c of [10, 50, 90]) {
-    profile[c - 2] = 0.6;
-    profile[c - 1] = 0.2;
-    profile[c] = 0.4;
-    profile[c + 1] = 0.2;
-    profile[c + 2] = 0.6;
-  }
-  const posX = detectBubblePositionsFromProfile(profile, 0.2, 0.8);
-  assert.equal(posX.length, 3);
-  assert.ok(Math.abs(posX[0] - 0.26) < 0.02);
-  assert.ok(Math.abs(posX[1] - 0.5) < 0.02);
-  assert.ok(Math.abs(posX[2] - 0.74) < 0.02);
-
+test('cropped bubbles become grid axes: X and Y merge independently, names and distances kept on a re-crop', () => {
+  const posX = [0.26, 0.5, 0.74];
   const gX = mergeDetectedGridAxis(undefined, 'x', posX);
   assert.equal(gX.x.length, 3);
   assert.equal(gX.y.length, 0);
@@ -225,6 +216,71 @@ test('bubble crop detector finds 3 grid bubbles from 1D ink profile and merges X
   assert.equal(gXY.y.length, 2);
   assert.equal(gXY.y[0].label, 'A');
   assert.equal(gXY.y[1].label, 'B');
+  // spacing is not guessed: offsets stay 0 until the user enters a distance
+  assert.ok([...gXY.x, ...gXY.y].every(l => l.offsetM === 0));
+
+  // cropping the same bubbles again moves the lines but keeps the names and distances entered
+  const named = { ...gXY, x: gXY.x.map((l, i) => ({ ...l, label: 'ABC'[i], offsetM: [0, 3.5, 5.7][i] })) };
+  const again = mergeDetectedGridAxis(named, 'x', [0.27, 0.51, 0.73]);
+  assert.deepEqual(again.x.map(l => [l.label, l.pos, l.offsetM]), [['A', 0.27, 0], ['B', 0.51, 3.5], ['C', 0.73, 5.7]]);
+  // flags follow their positions through the sort
+  assert.deepEqual(mergeDetectedGridAxis(undefined, 'x', [0.7, 0.3], [false, true]).x.map(l => [l.pos, l.onDrawnLine]), [[0.3, true], [0.7, false]]);
+  // a different number of bubbles starts the axis over
+  assert.equal(mergeDetectedGridAxis(named, 'x', [0.3, 0.7]).x[1].label, '2');
+});
+
+test('bubble crop: centers are the middle of each ring; digits, dimension line, ticks and text are not bubbles', () => {
+  // a 320 x 70 px box over a row of 3 bubbles (r 12, 2 px rings) the way a plan draws them
+  const w = 320, h = 70, cy = 20, r = 12;
+  const centers = [40, 150, 280];
+  for (const [lean, drawn] of [[0, true], [5, true], [-6, false]] as const) {
+    const dark = new Uint8Array(w * h);
+    const ink = (x: number, y: number) => { if (x >= 0 && y >= 0 && x < w && y < h) dark[Math.round(y) * w + Math.round(x)] = 1; };
+    for (const c of centers) {
+      for (let t = 0; t < 720; t++) for (const rr of [r, r - 1]) ink(c + rr * Math.cos((t * Math.PI) / 360), cy + rr * Math.sin((t * Math.PI) / 360));
+      for (let y = cy - 5; y <= cy + 5; y++) { ink(c + lean, y); ink(c + lean + 1, y); } // the digit, leaning
+      if (drawn) for (let y = cy + r; y < h; y++) if (y % 10 < 7) ink(c + 2, y); // dash-dot gridline below, drawn 2 px off the ring's middle
+    }
+    for (let x = 40; x <= 280; x++) ink(x, 55); // dimension line along part of the row, with ticks
+    for (const x of centers) for (let y = 51; y <= 59; y++) ink(x - 1, y);
+    for (let x = 85; x <= 105; x += 3) for (let y = 42; y <= 49; y++) ink(x, y); // dimension text "3.60": wide, short
+    for (let x = 85; x <= 105; x++) { ink(x, 42); ink(x, 49); }
+    const found = detectBubblesInCrop(dark, w, h, 'x');
+    const got = found.map(f => f.c);
+    assert.equal(got.length, 3, `lean ${lean}: ${got}`);
+    // pixel centres: the ring around pixel 40 has its middle at 40.5
+    got.forEach((g, i) => assert.ok(Math.abs(g - (centers[i] + 0.5)) <= 1, `lean ${lean}: ${got}`));
+    // the line is moved onto the drawn gridline when there is one, else left at the ring's middle (null)
+    const snapped = found.map(f => snapToDrawnLine(dark, w, h, 'x', f.c, f.across, f.r));
+    snapped.forEach((v, i) => drawn ? assert.equal(v, centers[i] + 2.5, `snap ${snapped}`) : assert.equal(v, null, `no line ${snapped}`));
+    // the same row as a column (axis y): transposed pixels give the same centers
+    const tr = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) tr[x * h + y] = dark[y * w + x];
+    const gotY = detectBubblesInCrop(tr, h, w, 'y').map(f => f.c);
+    assert.equal(gotY.length, 3);
+    gotY.forEach((g, i) => assert.ok(Math.abs(g - (centers[i] + 0.5)) <= 1, `axis y lean ${lean}: ${gotY}`));
+  }
+});
+
+test('entering bays one by one keeps earlier bays exact, even when the hand-placed lines are off', () => {
+  // drawing: 3.50 / 2.20 / 3.00 (total 8.70); lines placed by hand on the scan, slightly off scale
+  let g = mergeDetectedGridAxis(undefined, 'x', [0.200, 0.442, 0.588, 0.790]);
+  // an adjacent pair on an axis with no spacing yet scales the axis from that pair
+  g = calibrateGridPairDistance(g, 'x', 1, 2, 2.2, false);
+  assert.equal(Number((g.x[2].offsetM - g.x[1].offsetM).toFixed(3)), 2.2);
+  for (const [a, d] of [[0, 3.5], [1, 2.2], [2, 3.0]] as const) g = calibrateGridPairDistance(g, 'x', a, a + 1, d, false);
+  const bays = g.x.slice(1).map((l, i) => Number((l.offsetM - g.x[i].offsetM).toFixed(3)));
+  assert.deepEqual(bays, [3.5, 2.2, 3.0]);
+
+  // calibrating X updates beams along X only, never a beam along Y from the uncalibrated Y axis
+  g = mergeDetectedGridAxis(g, 'y', [0.3, 0.6]);
+  g.y[1].offsetM = 9; // stale Y value
+  const members: ExtractedMember[] = [
+    { ...sampleBeam, gridLocation: '1/A-2/A', length: 1 },
+    { ...sampleBeam, gridLocation: '1/A-1/B', length: 4 },
+  ];
+  const updates = applyGridSpansToMembers(members, g, 2, 'x');
+  assert.deepEqual(updates.map(u => [u.index, u.patch.length]), [[0, 3.5]]);
 });
 
 test('evaluateProjectQa flags a piece far larger than its type median, and pending reviews', () => {
@@ -243,4 +299,10 @@ test('evaluateProjectQa flags a piece far larger than its type median, and pendi
   const qa2 = evaluateProjectQa({ ...base, items: [col('C1', 0.12, 1, { status: 'NEEDS_REVIEW' }), col('C2', 9, 1, { status: 'REJECTED' })] } as any);
   assert.equal(qa2.pendingReviewCount, 1);
   assert.ok(qa2.warnings.some(w => w.includes('รอผู้ตรวจ')));
+});
+
+test('unusedBackupPdfs keeps only drawings a backup slot points to', () => {
+  const rec = (pdfKey?: string) => ({ savedAt: '', projectName: 'p', memberCount: 1, raw: '{}', pdfKey });
+  assert.deepEqual(unusedBackupPdfs([rec('k2'), rec('k1')], ['k0', 'k1', 'k2']), ['k0']);
+  assert.deepEqual(unusedBackupPdfs([rec('k2'), undefined, rec()], ['k1', 'k2']), ['k1']);
 });

@@ -38,6 +38,7 @@ export const TYPE_TH: Record<string, string> = {
 export const SOURCE_BADGE: Record<FieldSource, { th: string; cls: string }> = {
   drawing: { th: 'จากแบบ', cls: 'text-emerald-700 bg-emerald-50 border-emerald-200' },
   grid: { th: 'จากกริด', cls: 'text-emerald-700 bg-emerald-50 border-emerald-200' },
+  measured: { th: 'วัดจากรูป', cls: 'text-sky-700 bg-sky-50 border-sky-200' },
   inferred: { th: 'อนุมาน', cls: 'text-slate-600 bg-slate-100 border-slate-200' },
   assumed: { th: 'ค่าสมมติ', cls: 'text-amber-700 bg-amber-50 border-amber-200' },
   missing: { th: 'ไม่พบ', cls: 'text-rose-700 bg-rose-50 border-rose-200' },
@@ -94,7 +95,7 @@ export const SectionTable: React.FC<SectionTableProps> = ({
     if (!f.source) return undefined;
     const srcs = g.idx.map(i => members[i].provenance?.fieldSources[f.source!]).filter(Boolean) as FieldSource[];
     if (!srcs.length) return undefined;
-    return srcs.includes('missing') ? 'missing' : srcs.includes('assumed') ? 'assumed' : srcs.includes('inferred') ? 'inferred' : srcs[0];
+    return srcs.includes('missing') ? 'missing' : srcs.includes('assumed') ? 'assumed' : srcs.includes('inferred') ? 'inferred' : srcs.includes('measured') ? 'measured' : srcs[0];
   };
 
   const setDraftField = (key: string, field: keyof ExtractedMember, val: any) => {
@@ -118,7 +119,7 @@ export const SectionTable: React.FC<SectionTableProps> = ({
       for (const f of fields) {
         if (!f.source) continue;
         if (draft[f.key] !== undefined) fs[f.source] = 'reviewer';
-        else if (fs[f.source] === 'inferred' || fs[f.source] === 'assumed') fs[f.source] = 'reviewer';
+        else if (fs[f.source] === 'inferred' || fs[f.source] === 'assumed' || fs[f.source] === 'measured') fs[f.source] = 'reviewer';
       }
       const provenance = m.provenance && {
         ...m.provenance, fieldSources: fs, confidence: Math.max(m.provenance.confidence, 0.9),
@@ -201,7 +202,7 @@ export const SectionTable: React.FC<SectionTableProps> = ({
         const m = members[i];
         const fs = { ...(m.provenance?.fieldSources || {}) };
         for (const f of fields) {
-          if (f.source && (fs[f.source] === 'inferred' || fs[f.source] === 'assumed')) fs[f.source] = 'reviewer';
+          if (f.source && (fs[f.source] === 'inferred' || fs[f.source] === 'assumed' || fs[f.source] === 'measured')) fs[f.source] = 'reviewer';
         }
         const provenance = m.provenance && {
           ...m.provenance, fieldSources: fs, confidence: Math.max(m.provenance.confidence, 0.9),

@@ -31,7 +31,7 @@ export const memoryStore = (): PageCacheStore & { map: Map<string, CachedOcr> } 
 };
 
 /** IndexedDB store of this browser (null where IndexedDB is unavailable) */
-export function indexedDbStore<T = CachedOcr>(dbName = 'structboq-page-ocr', storeName = 'pages'): { get(key: string): Promise<T | undefined>; put(key: string, value: T): Promise<void> } | null {
+export function indexedDbStore<T = CachedOcr>(dbName = 'structboq-page-ocr', storeName = 'pages'): { get(key: string): Promise<T | undefined>; put(key: string, value: T): Promise<void>; keys(): Promise<string[]>; delete(key: string): Promise<void> } | null {
   if (typeof indexedDB === 'undefined') return null;
   let db: Promise<IDBDatabase> | null = null;
   const open = () => (db ??= new Promise<IDBDatabase>((res, rej) => {
@@ -48,5 +48,7 @@ export function indexedDbStore<T = CachedOcr>(dbName = 'structboq-page-ocr', sto
   return {
     get: key => run<T | undefined>('readonly', s => s.get(key)),
     put: (key, value) => run<void>('readwrite', s => s.put(value, key)).then(() => undefined),
+    keys: () => run<string[]>('readonly', s => s.getAllKeys()),
+    delete: key => run<void>('readwrite', s => s.delete(key)).then(() => undefined),
   };
 }

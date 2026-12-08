@@ -3,7 +3,7 @@
  * Shared by the browser (direct download) and the optional Node server.
  */
 import * as XLSX from 'xlsx';
-import { CALC_ENGINE_VERSION, CONFLICT_FIELD, conflictText, engineIdentity, REQUIRED_SPECS, specValueText, DEFAULT_MATERIAL_SPECS } from '../engine/qsEngine';
+import { CALC_ENGINE_VERSION, CONFLICT_FIELD, conflictText, engineIdentity, REQUIRED_SPECS, specValueText, DEFAULT_MATERIAL_SPECS, computeFactorFMultiplier } from '../engine/qsEngine';
 
 export function buildBoqWorkbook(result: any): XLSX.WorkBook {
   const wb = XLSX.utils.book_new();
@@ -236,7 +236,7 @@ export function buildBoqWorkbook(result: any): XLSX.WorkBook {
   XLSX.utils.book_append_sheet(wb, wsPorRor4, '4. แบบ ปร.4 แยก 6 หมวด');
 
   // Sheet 5: แบบ ปร.5 สรุป Factor F กรมบัญชีกลาง
-  const factorF = result.factorF || 1.3054;
+  const factorF = result.factorF || computeFactorFMultiplier();
   const factorParams = result.factorFParams || {
     advancePaymentPct: 0,
     interestRatePct: 6,
@@ -249,7 +249,7 @@ export function buildBoqWorkbook(result: any): XLSX.WorkBook {
 
   const porRor5Data = [
     ['แบบ ปร.5 : แบบสรุปค่าก่อสร้าง (Comptroller General Factor F Summary)'],
-    [`โครงการ: ${result.projectName || 'โครงการก่อสร้าง'} | อ้างอิงตาราง Factor F งานอาคาร กรมบัญชีกลาง`],
+    [`โครงการ: ${result.projectName || 'โครงการก่อสร้าง'} | ${factorParams.manualF ? 'ค่า F จากตารางกรมบัญชีกลาง (ผู้ใช้กรอก)' : 'ค่า F ประมาณจากสูตร — ไม่ใช่ค่าจากตารางกรมบัญชีกลาง'}`],
     [],
     ['ลำดับ', 'กลุ่มงาน / รายการ', 'ค่างานต้นทุน (บาท)', 'ค่า Factor F', 'รวมค่าก่อสร้าง (บาท)', 'หมายเหตุ'],
     ['1', 'กลุ่มงานวิศวกรรมโครงสร้าง ค.ส.ล. (Direct Cost)', totalDirectCostAll, factorF, totalWithFactorF, 'คำนวณจากแบบ ปร.4 ทั้ง 6 หมวด'],
