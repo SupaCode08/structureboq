@@ -9,6 +9,8 @@ import { extractSmallStrokes, rasterize } from './vectorText.ts';
 import { parseDxf } from './dxfParser.ts';
 import { ocrPdfPage, parsePageSpec, partitionDrawingPages } from './pdfOcrPipeline.ts';
 import type { OcrWord, PageOcr } from './types.ts';
+import { mergeSheetReadings } from '../engine/sheetMerge.ts';
+import { computeProject } from '../engine/qsEngine.ts';
 
 const VP = { width: 842, height: 595, transform: [1, 0, 0, -1, 0, 595] };
 const item = (str: string, x: number, yTop: number, w = str.length * 5) => ({ str, transform: [10, 0, 0, 10, x, 595 - yTop - 8], width: w, height: 10 });
@@ -79,6 +81,7 @@ test('Rule reader: grid from the dimension chain, tags tied to grid spans and ba
       word('GB2', gx(1.35), gy(0) - 8), word('GB2', gx(1.35), gy(0) - 8 + 0.0), // duplicate reading
       word('GBI', gx(4.2) - 8, gy(1.8), true),                                 // OCR "I" for "1"
       word('S0', gx(1.35), gy(1.8)),
+      word('S0', gx(2.2), gy(1.8)),                                             // second panel of the same bay (split by an inner beam)
       word('GB1', gx(6.6) - 8, gy(1.8), true),
     ],
   };
@@ -93,8 +96,15 @@ test('Rule reader: grid from the dimension chain, tags tied to grid spans and ba
   const gb1 = p.instances.filter(i => i.tag === 'GB1');
   assert.equal(gb1.length, 2);                                   // GBI repaired to GB1
   assert.ok(gb1.every(i => i.length_m === 3.6));
-  const s0 = p.instances.find(i => i.tag === 'S0')!;
-  assert.equal(s0.from_grid, 'A/1'); assert.equal(s0.to_grid, 'B/2');
+  const s0s = p.instances.filter(i => i.tag === 'S0');
+  assert.equal(s0s.length, 2, 'two labels of one slab in one bay are two panels');
+  assert.ok(s0s.every(s => s.from_grid === 'A/1' && s.to_grid === 'B/2'));
+  // the panels share the bay's 2.70 x 3.60 once, split along the labels' row; the split is flagged, not measured
+  const slabs = mergeSheetReadings(readings, 'x.pdf').members.filter(m => m.tag === 'S0');
+  assert.equal(slabs.length, 2);
+  assert.ok(slabs.every(s => s.width === 1.35 && s.depth === 3.6 && s.provenance?.fieldSources?.width === 'assumed'));
+  assert.deepEqual(slabs.map(s => s.gridLocation), ['A/1–B/2 (แผ่น 1/2)', 'A/1–B/2 (แผ่น 2/2)']);
+  assert.ok(computeProject(slabs, 'x').items.every(i => i.status !== 'REJECTED'), 'the second panel is not a duplicate');
   const sec = readings.find(r => r.page === 34)!.sections.find(s => s.tag === 'GB1')!;
   assert.equal(sec.width_m, 0.15); assert.equal(sec.depth_m, 0.35); assert.equal(sec.top_rebar, '2-DB16');
 });

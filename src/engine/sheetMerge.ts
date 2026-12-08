@@ -511,16 +511,27 @@ export function mergeSheetReadings(
           } as ExtractedMember);
         } else if (mType === 'SLAB') {
           const a = gridPoint(sh, inst.from_grid), b = gridPoint(sh, inst.to_grid);
-          const sx = a && b ? Number(Math.abs(a.x - b.x).toFixed(3)) : 0;
-          const sy = a && b ? Number(Math.abs(a.y - b.y).toFixed(3)) : 0;
+          let sx = a && b ? Number(Math.abs(a.x - b.x).toFixed(3)) : 0;
+          let sy = a && b ? Number(Math.abs(a.y - b.y).toFixed(3)) : 0;
           const isPrecast = /^SP/.test(piece.tag);
           const t = sec?.def.thickness_m || (isPrecast ? 0.05 : 0);
           fs.width = sx ? 'grid' : 'missing';
           fs.depth = sy ? 'grid' : 'missing';
+          // n panels of one slab named in one bay: the bay's area once, shared equally along the axis the labels lie on
+          const panels = (sh.instances || []).filter(o => o.member_type === 'SLAB' && o.tag === inst.tag && o.from_grid === inst.from_grid && o.to_grid === inst.to_grid && o.plan_title === inst.plan_title);
+          // each panel its own grid location: the engine rejects a second member with the same tag at the same location
+          const panelLoc = panels.length > 1 ? `${gridLoc} (แผ่น ${panels.indexOf(inst) + 1}/${panels.length})` : gridLoc;
+          if (panels.length > 1 && sx && sy) {
+            const spread = (k: number) => { const c = panels.map(o => ((o.box_2d?.[k] ?? 0) + (o.box_2d?.[k + 2] ?? 0)) / 2); return Math.max(...c) - Math.min(...c); };
+            const alongX = spread(1) >= spread(0);
+            if (alongX) { sx = Number((sx / panels.length).toFixed(3)); fs.width = 'assumed'; }
+            else { sy = Number((sy / panels.length).toFixed(3)); fs.depth = 'assumed'; }
+            conflicts.push(`${piece.tag} มี ${panels.length} แผ่นในช่อง ${gridLoc}: ${alongX ? 'กว้าง' : 'ยาว'}แต่ละแผ่นแบ่งเท่ากันจากระยะกริด (ไม่ได้วัดตำแหน่งคานกลางช่อง) ตรวจยืนยัน`);
+          }
           fs.length = sec?.def.thickness_m ? 'drawing' : isPrecast ? 'inferred' : 'missing';
           const onGround = /ทราย|ดินเดิม|on ground/i.test(sec?.def.evidence || '') || (sh.sheet_type === 'framing_plan' && /ชั้น\s*1|1F|ground/i.test(level) && /^S0/.test(piece.tag));
           pushMember({
-            ...base, width: sx, depth: sy, length: t,
+            ...base, gridLocation: panelLoc, width: sx, depth: sy, length: t,
             slabType: isPrecast ? 'PRECAST_PLANK' : onGround ? 'SLAB_ON_GROUND' : 'CAST_IN_PLACE',
             topRebar: sec?.def.top_rebar || sec?.def.main_rebar || '', bottomRebar: sec?.def.bottom_rebar || '',
             provenance: { evidence, fieldSources: fs, confidence: Math.min(conf, sx && sy ? 1 : 0.4), conflicts },
@@ -625,15 +636,16 @@ export function mergeSheetReadings(
     }
   }
 
+  const bayOf = (m: ExtractedMember) => (m.gridLocation || '').replace(/ \(แผ่น \d+\/\d+\)$/, '');
   const slabRects = members.filter(m => m.memberType === 'SLAB').map(m => {
-    const [from, to] = (m.gridLocation || '').split('–');
+    const [from, to] = bayOf(m).split('–');
     const sh = sheets.find(x => x.page === m.provenance?.evidence[0]?.page && x.grid);
     const a = sh && gridPoint(sh, from), b = sh && gridPoint(sh, to);
     return a && b ? { m, x0: Math.min(a.x, b.x), x1: Math.max(a.x, b.x), y0: Math.min(a.y, b.y), y1: Math.max(a.y, b.y) } : null;
   }).filter(Boolean) as { m: ExtractedMember; x0: number; x1: number; y0: number; y1: number }[];
   for (let i = 0; i < slabRects.length; i++) for (let j = i + 1; j < slabRects.length; j++) {
     const p = slabRects[i], q = slabRects[j];
-    if (p.m.level !== q.m.level || p.m.gridLocation === q.m.gridLocation) continue;
+    if (p.m.level !== q.m.level || bayOf(p.m) === bayOf(q.m)) continue;
     const ox = Math.min(p.x1, q.x1) - Math.max(p.x0, q.x0), oy = Math.min(p.y1, q.y1) - Math.max(p.y0, q.y0);
     if (ox > 0.05 && oy > 0.05) {
       const msg = (o: ExtractedMember) => `พื้นซ้อนทับกับ ${o.tag} ${o.gridLocation} (${(ox * oy).toFixed(2)} ตร.ม.) — นับซ้ำได้ เลือกอันที่ถูก`;

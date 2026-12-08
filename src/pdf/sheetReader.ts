@@ -1453,8 +1453,11 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
               const i = spanIndex(pl.xs, x), j = spanIndex(pl.ys, y);
               if (i >= 0 && j >= 0 && i < pl.xs.length - 1 && j < pl.ys.length - 1) {
                 const from_grid = `${yLab[j]}/${xLab[i]}`, to_grid = `${yLab[j + 1]}/${xLab[i + 1]}`;
-                // the same slab named twice in one bay is that bay split by an inner beam: its panels add up to the bay once
-                if (!instances.some(o => o.member_type === 'SLAB' && o.tag === tag && o.from_grid === from_grid && o.to_grid === to_grid && o.plan_title === title)) {
+                // the same slab named twice in one bay is the bay split into panels: each kept (merge shares the bay's area);
+                // only a label read twice on the same spot is dropped
+                const [y0, x0, y1, x1] = base.box_2d;
+                if (!instances.some(o => o.member_type === 'SLAB' && o.tag === tag && o.from_grid === from_grid && o.to_grid === to_grid && o.plan_title === title
+                  && o.box_2d && o.box_2d[1] < x1 && x0 < o.box_2d[3] && o.box_2d[0] < y1 && y0 < o.box_2d[2])) {
                   instances.push({ ...base, tag, member_type: 'SLAB', from_grid, to_grid });
                 }
               }
