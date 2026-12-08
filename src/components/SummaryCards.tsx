@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import type { CalculatedQuantity, CategorySummary } from '../engine/qsEngine';
+import type { BOQProjectResult, CalculatedQuantity, CategorySummary } from '../engine/qsEngine';
 import type { Language } from '../utils/translations';
 import { TYPE_TH } from './SectionTable';
+import { computePrivateBid, evaluateProjectQa, type PrivatePricingConfig } from '../engine/projectTools';
 
 interface SummaryCardsProps {
   items: CalculatedQuantity[];
@@ -24,6 +25,8 @@ interface SummaryCardsProps {
   categorySummaries?: Record<string, CategorySummary>;
   onOpenMaterialSpecs?: () => void;
   onOpenFactorF?: () => void;
+  privatePricing?: PrivatePricingConfig;
+  projectResult?: BOQProjectResult;
 }
 
 type Metric = 'concrete' | 'formwork' | 'rebar' | 'cost';
@@ -45,7 +48,7 @@ const checkState = (i: CalculatedQuantity) =>
  */
 export const SummaryCards: React.FC<SummaryCardsProps> = ({
   items, onSelectItem, totalVolumeM3, totalFormworkM2, totalRebarWeightKg = 0, totalCostThb = 0, factorF = 1,
-  totalCostWithFactorF, categorySummaries, onOpenFactorF,
+  totalCostWithFactorF, categorySummaries, onOpenFactorF, privatePricing, projectResult,
 }) => {
   const [open, setOpen] = useState<Metric | null>(null);
   const counted = items.filter(i => checkState(i) !== 'out');
@@ -69,11 +72,25 @@ export const SummaryCards: React.FC<SummaryCardsProps> = ({
     });
   }, [open, items]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const grand = totalCostWithFactorF || totalCostThb * factorF;
+  const isPrivate = privatePricing?.mode === 'private';
+  const privBid = isPrivate ? computePrivateBid(totalCostThb, privatePricing) : null;
+  const grand = privBid ? privBid.grandTotalThb : (totalCostWithFactorF || totalCostThb * factorF);
   const cats = Object.values(categorySummaries || {});
+  const qa = useMemo(() => (projectResult ? evaluateProjectQa(projectResult) : null), [projectResult]);
 
   return (
     <div className="space-y-3">
+      {qa && qa.steelRatioKgPerM3 !== null && (
+        <div className={`rounded-xl border px-4 py-2.5 text-xs flex flex-wrap items-center gap-x-4 gap-y-1 ${
+          qa.warnings.length ? 'bg-amber-50/70 border-amber-200 text-amber-900' : 'bg-emerald-50/60 border-emerald-200 text-emerald-900'
+        }`}>
+          <span className="font-semibold">
+            QA โครงการ: อัตราเหล็กเฉลี่ย <b className="font-mono">{qa.steelRatioKgPerM3}</b> กก./ลบ.ม.{' '}
+            ({qa.steelStatus === 'ok' ? 'อยู่ในเกณฑ์ปกติ 60–160' : qa.steelStatus === 'low' ? 'ต่ำกว่าเกณฑ์ 60' : 'สูงกว่าเกณฑ์ 160'})
+          </span>
+          {qa.warnings.map((w, i) => <span key={i} className="text-amber-800">· {w}</span>)}
+        </div>
+      )}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         {(Object.keys(METRIC) as Metric[]).map(m => {
           const s = share(m);
@@ -85,7 +102,11 @@ export const SummaryCards: React.FC<SummaryCardsProps> = ({
             >
               <div className="text-sm text-slate-600">{METRIC[m].label}</div>
               <div className="text-2xl font-semibold text-slate-900 tabular-nums">{fmt(totals[m], METRIC[m].digits)} <span className="text-sm font-normal text-slate-500">{METRIC[m].unit}</span></div>
-              {m === 'cost' && <div className="text-sm text-slate-600 tabular-nums">รวม Factor F {factorF.toFixed(4)} = <b>{fmt(grand, 0)}</b></div>}
+              {m === 'cost' && (
+                <div className="text-sm text-slate-600 tabular-nums">
+                  {isPrivate ? <>เอกชน (OH+กำไร+VAT) = <b>{fmt(grand, 0)}</b></> : <>รวม Factor F {factorF.toFixed(4)} = <b>{fmt(grand, 0)}</b></>}
+                </div>
+              )}
               <div className="mt-2 flex h-1.5 rounded-full overflow-hidden bg-slate-200" title="สัดส่วนของยอดนี้ที่ผ่านอัตโนมัติ / ผู้ตรวจยืนยันแล้ว / ยังไม่ตรวจ">
                 <div className="bg-emerald-600" style={{ width: `${s.auto * 100}%` }} />
                 <div className="bg-blue-600" style={{ width: `${s.checked * 100}%` }} />

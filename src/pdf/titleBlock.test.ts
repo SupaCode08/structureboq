@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { titleBlockStrokes, titleBlockVerdict, sheetCodeVerdict, rightColumnRules, photoVerdict } from './titleBlock.ts';
+import { titleBlockStrokes, titleBlockVerdict, sheetCodeVerdict, rightColumnRules, photoVerdict, CORNER_OCR_FAILED, memoizable } from './titleBlock.ts';
 import type { Polyline } from './vectorText.ts';
 
 test('titleBlockVerdict: classification cases', () => {
@@ -98,3 +98,9 @@ test('photoVerdict: classify photos/renders by colour and white share', () => {
 });
 
 
+
+test('page sort memo: a failed corner OCR is never remembered, a real verdict is', () => {
+  assert.equal(memoizable({ reason: CORNER_OCR_FAILED }), false);
+  assert.equal(memoizable({}), true);
+  assert.equal(memoizable({ reason: 'ข้ามแผ่นไม่ใช่โครงสร้าง (A-01)' }), true);
+});

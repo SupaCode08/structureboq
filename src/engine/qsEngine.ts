@@ -92,7 +92,8 @@ export interface RebarSummaryDetails {
 }
 
 /** Where a field value came from. */
-export type FieldSource = 'drawing' | 'grid' | 'inferred' | 'assumed' | 'missing' | 'reviewer';
+/** measured: taken off the drawn outline at the drawing scale */
+export type FieldSource = 'drawing' | 'grid' | 'measured' | 'inferred' | 'assumed' | 'missing' | 'reviewer';
 
 /** Formally classified provenance source levels for release gating. */
 export type ProvenanceLevel =
@@ -750,6 +751,8 @@ export interface FactorFParams {
   vatPct: number;
   overheadPct: number;
   profitPct: number;
+  /** F read from the official Comptroller General table for this project's cost band; overrides the estimate when > 0. */
+  manualF?: number;
 }
 
 export const DEFAULT_FACTOR_F_PARAMS: FactorFParams = {
@@ -761,7 +764,10 @@ export const DEFAULT_FACTOR_F_PARAMS: FactorFParams = {
   profitPct: 5.5,
 };
 
+/** Estimate of F from the percentages (advance payment and retention do not enter it); a table value given in manualF wins. */
 export function computeFactorFMultiplier(params: FactorFParams = DEFAULT_FACTOR_F_PARAMS): number {
+  const tableF = Number(params.manualF); // may come from an imported project file
+  if (tableF > 0) return Number(tableF.toFixed(4));
   const directFactor = 1.0 + (params.overheadPct + params.profitPct + (params.interestRatePct * 0.5)) / 100.0;
   const vatFactor = 1.0 + (params.vatPct / 100.0);
   return Number((directFactor * vatFactor).toFixed(4));
@@ -837,12 +843,8 @@ export function normalizeDimension(val: number, declaredUnit?: string): number {
     if (u === 'cm' || u === 'centimeter' || u === 'centimeters') {
       return Number((val / 100).toFixed(4));
     }
-    if (u === 'm' || u === 'meter' || u === 'meters') {
-      if (val >= 50.0) {
-        return Number((val / 1000).toFixed(4));
-      }
-      return Number(val.toFixed(4));
-    }
+    // a value declared in metres is metres, however long (a 60 m wall is 60 m)
+    if (u === 'm' || u === 'meter' || u === 'meters') return Number(val.toFixed(4));
   }
 
   if (val >= 100.0) {
@@ -1609,7 +1611,7 @@ export function unconfirmedRequiredFields(m: ExtractedMember): string[] {
   const fs = m.provenance?.fieldSources || {};
   const required = CRITICAL_FIELDS[m.memberType].map(f => f.field);
   if (fs.support) required.push('support');
-  return required.filter(f => fs[f] !== 'drawing' && fs[f] !== 'grid' && fs[f] !== 'reviewer');
+  return required.filter(f => fs[f] !== 'drawing' && fs[f] !== 'grid' && fs[f] !== 'measured' && fs[f] !== 'reviewer');
 }
 
 /** Flags tied to one field: approving the whole member cannot settle them, only typing or confirming that field can. */
@@ -1783,6 +1785,8 @@ function provenanceFlags(member: ExtractedMember): ReviewFlag[] {
       flags.push({ code: 'FIELD_ASSUMED', severity: 'warn', field, message: `${label}: ใช้ค่าสมมติ — ยืนยันกับแบบ` });
     } else if (src === 'inferred') {
       flags.push({ code: 'FIELD_INFERRED', severity: 'warn', field, message: `${label}: อนุมานจากข้อมูลอื่น — ยืนยันกับแบบ` });
+    } else if (src === 'measured') {
+      flags.push({ code: 'FIELD_MEASURED', severity: 'info', field, message: `${label}: วัดจากรูปตามมาตราส่วน (${(member as any)[field]}) — ตรวจกับแบบ` });
     }
   }
   for (const [field, src] of Object.entries(p.fieldSources)) {

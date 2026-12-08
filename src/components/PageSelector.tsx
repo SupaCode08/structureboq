@@ -17,6 +17,8 @@ interface Props {
   onProcess: (selection: PageSelection) => void;
   /** read the whole file and let the reader find the structural sheets (the behaviour without a selection) */
   onReadAll: () => void;
+  /** open PDF immediately for manual gridline + click-to-place without running OCR */
+  onQuickOpen?: () => void;
   onCancel: () => void;
   busy: boolean;
 }
@@ -93,7 +95,7 @@ const Thumb: React.FC<{
   );
 };
 
-export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onReadAll, onCancel, busy }) => {
+export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onReadAll, onQuickOpen, onCancel, busy }) => {
   const [doc, setDoc] = useState<PdfDoc | null>(null);
   const [error, setError] = useState('');
   const [sel, setSel] = useState<PageSelection | null>(null);
@@ -201,6 +203,11 @@ export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onRea
         {restored && <span data-selection-restored className="text-xs text-slate-500">(หน้าที่เลือกไว้ครั้งก่อนของไฟล์นี้ — แก้ได้)</span>}
         <span className="ml-auto flex flex-wrap gap-2">
           <button type="button" className={btn} onClick={onCancel} disabled={busy}>ยกเลิก</button>
+          {onQuickOpen && (
+            <button type="button" className="px-2.5 py-1 rounded-md border border-amber-400 bg-amber-50 text-amber-900 text-sm font-medium hover:bg-amber-100" onClick={onQuickOpen} disabled={busy} title="เปิดแบบทันทีโดยไม่รัน OCR — เบาเครื่อง ตีผังกริดและวางชิ้นส่วนเองได้เลย">
+              เปิดแบบเร็ว (ไม่รัน OCR)
+            </button>
+          )}
           <button type="button" className={btn} onClick={onReadAll} disabled={busy} title="ระบบหาแผ่นโครงสร้างเองจากทุกหน้า">อ่านทุกหน้า (หาแผ่นโครงสร้างเอง)</button>
           <button type="button" disabled={busy || !canProcess(sel)} onClick={() => { rememberSelection(browserStore(), sel); onProcess(sel); }}
             className="px-3 py-1 rounded-md bg-blue-600 text-white font-semibold disabled:opacity-40">ประมวลผลหน้าที่เลือก</button>

@@ -4,7 +4,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readSheets, footingMeshAt, footingSections, footingBarNotes, completeTag, stairSteps, detailScaleOnly } from './sheetReader.ts';
+import { readSheets, footingMeshAt, footingSections, footingBarNotes, completeTag, stairSteps, detailScaleOnly, slabThickness } from './sheetReader.ts';
 import type { OcrWord, PageOcr } from './types.ts';
 
 const W = 1207, H = 844;
@@ -20,6 +20,21 @@ function section(x0: number, wM: number, t: number, y = 0.3, bottomInPieces = fa
   const x1 = x0 + wM * kx, c = (x0 + x1) / 2, g = 0.1 * kx, yb = y + t * ky;
   return [[x0, y, c - g], [c + g, y, x1], ...(bottomInPieces ? [[x0, yb, c], [c, yb, x1]] as [number, number, number][] : [[x0, yb, x1] as [number, number, number]])];
 }
+
+test('slab thickness drawn at 1:20 with no number: outer faces of the line stack, bars and beam ends ignored', () => {
+  const k20 = (pt: number) => (50 * 72 / 25.4) / pt;
+  // a slab between two beams: top face, two bar lines, soffit; beam bottoms (short) and a span dimension line well below
+  const segs: [number, number, number][] = [
+    [0.1058, 0.7309, 0.2935], [0.1111, 0.7349, 0.1575], [0.1111, 0.7435, 0.2883], [0.1292, 0.7477, 0.2701],
+    [0.1058, 0.798, 0.1292], [0.2701, 0.798, 0.2935], [0.121, 0.8442, 0.2783],
+  ];
+  assert.equal(slabThickness(segs, [0, 0.69, 0.4, 0.888], k20(W), k20(H)), 0.1);
+  assert.equal(slabThickness(segs.slice(0, 1), [0, 0.69, 0.4, 0.888], k20(W), k20(H)), null, 'one line is no slab');
+  assert.equal(slabThickness([segs[0], segs[3]], [0, 0.69, 0.4, 0.888], k20(W), k20(H)), null, 'two lines with no bar between are not shown to be a slab');
+  // slab on a sand bed: a face line mid-depth makes the layers ambiguous
+  const layered: [number, number, number][] = [[0.1378, 0.1683, 0.2499], [0.1378, 0.1726, 0.246], [0.1377, 0.1851, 0.2264], [0.1378, 0.2018, 0.2381]];
+  assert.equal(slabThickness(layered, [0, 0.1, 0.4, 0.297], k20(W), k20(H)), null);
+});
 
 test('a footing bottom line drawn in two pieces still closes the section', () => {
   const got = footingSections(section(0.1, 0.95, 0.2, 0.3, true), kx, ky);

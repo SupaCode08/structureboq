@@ -86,3 +86,8 @@ export function photoVerdict(px: { data: Uint8Array | Uint8ClampedArray; width: 
 }
 
 
+
+/** the OCR engine failed on the title-block corner: not a verdict on the page, so it is shown and never remembered */
+export const CORNER_OCR_FAILED = 'OCR มุมกระดาษล้มเหลว — โหลดหน้าเว็บใหม่แล้วเปิดไฟล์อีกครั้ง';
+/** a failed corner OCR is kept out of the sort memo, so the next open tries the page again */
+export const memoizable = (cls: { reason?: string }) => cls.reason !== CORNER_OCR_FAILED;

@@ -1,5 +1,5 @@
 import React from 'react';
-import { BOQProjectResult, MaterialSpecs, FactorFParams } from '../engine/qsEngine';
+import { BOQProjectResult, MaterialSpecs, FactorFParams, computeFactorFMultiplier } from '../engine/qsEngine';
 import { Printer, X, Download, ShieldCheck, CheckCircle2, AlertTriangle } from 'lucide-react';
 
 interface OfficialReportModalProps {
@@ -93,7 +93,7 @@ export const OfficialReportModal: React.FC<OfficialReportModalProps> = ({
                       ฿{(result.totalProjectCostThb || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })}
                     </td>
                     <td className="p-2 border-r border-slate-300 text-center font-mono font-bold text-blue-700">
-                      {(result.factorF || 1.3054).toFixed(4)}
+                      {(result.factorF || computeFactorFMultiplier()).toFixed(4)}
                     </td>
                     <td className="p-2 text-right font-mono font-bold text-emerald-800">
                       ฿{(result.totalCostWithFactorF || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })}
@@ -112,7 +112,7 @@ export const OfficialReportModal: React.FC<OfficialReportModalProps> = ({
 
               {factorParams && (
                 <div className="mt-2 p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-600 space-y-0.5">
-                  <div className="font-semibold text-slate-700">เกณฑ์คำนวณ Factor F:</div>
+                  <div className="font-semibold text-slate-700">เกณฑ์คำนวณ Factor F: {factorParams.manualF ? 'ค่าจากตารางกรมบัญชีกลาง (ผู้ใช้กรอก)' : 'ประมาณจากสูตร ไม่ใช่ค่าจากตาราง'}</div>
                   <div className="grid grid-cols-2 gap-x-4">
                     <span>• เงินล่วงหน้าจ่าย: {factorParams.advancePaymentPct}%</span>
                     <span>• อัตราดอกเบี้ยเงินกู้: {factorParams.interestRatePct}%</span>

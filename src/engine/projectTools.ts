@@ -1,0 +1,657 @@
+/**
+ * Pure helpers for project archive (.structboq.json), floor cloning,
+ * private vs. government pricing summary, and 2D click-to-place member creation.
+ */
+import type { BOQProjectResult, ExtractedMember, FactorFParams, MaterialSpecs } from './qsEngine';
+import type { ReviewLogEntry } from './reviewLog';
+import type { SheetReading } from './sheetMerge';
+
+export interface PrivatePricingConfig {
+  mode: 'gov' | 'private';
+  overheadPct: number;
+  profitPct: number;
+  vatPct: number;
+}
+
+export const DEFAULT_PRIVATE_PRICING: PrivatePricingConfig = {
+  mode: 'gov',
+  overheadPct: 10,
+  profitPct: 8,
+  vatPct: 7,
+};
+
+export interface PrivateBidSummary {
+  directCostThb: number;
+  overheadThb: number;
+  profitThb: number;
+  subtotalThb: number;
+  vatThb: number;
+  grandTotalThb: number;
+}
+
+const clampPct = (v: number) => (Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 0);
+
+/** Compute private-sector bid breakdown (Direct + Overhead + Profit + VAT). */
+export function computePrivateBid(directCostThb: number, cfg: PrivatePricingConfig): PrivateBidSummary {
+  const direct = Number.isFinite(directCostThb) && directCostThb > 0 ? directCostThb : 0;
+  const oh = clampPct(cfg.overheadPct);
+  const pf = clampPct(cfg.profitPct);
+  const vat = clampPct(cfg.vatPct);
+  const overheadThb = direct * (oh / 100);
+  const profitThb = (direct + overheadThb) * (pf / 100);
+  const subtotalThb = direct + overheadThb + profitThb;
+  const vatThb = subtotalThb * (vat / 100);
+  const grandTotalThb = subtotalThb + vatThb;
+  return {
+    directCostThb: Number(direct.toFixed(2)),
+    overheadThb: Number(overheadThb.toFixed(2)),
+    profitThb: Number(profitThb.toFixed(2)),
+    subtotalThb: Number(subtotalThb.toFixed(2)),
+    vatThb: Number(vatThb.toFixed(2)),
+    grandTotalThb: Number(grandTotalThb.toFixed(2)),
+  };
+}
+
+/** Distinct non-empty floor levels present in members. */
+export function listMemberLevels(members: ExtractedMember[]): string[] {
+  const seen = new Set<string>();
+  for (const m of members) {
+    const lv = (m.level || '').trim();
+    if (lv) seen.add(lv);
+  }
+  return [...seen];
+}
+
+/** Clone all members from one floor level to a new target floor level. */
+export function cloneFloorMembers(
+  members: ExtractedMember[],
+  fromLevel: string,
+  toLevel: string,
+): ExtractedMember[] {
+  const src = fromLevel.trim();
+  const dst = toLevel.trim();
+  if (!src || !dst || src === dst) return [];
+  const matches = members.filter(m => (m.level || '').trim() === src);
+  return matches.map(m => ({
+    ...m,
+    level: dst,
+    review: undefined,
+    rebarSets: m.rebarSets ? m.rebarSets.map(s => ({ ...s })) : undefined,
+    provenance: m.provenance
+      ? {
+          ...m.provenance,
+          fieldSources: { ...m.provenance.fieldSources },
+          evidence: (m.provenance.evidence || []).map(e => ({ ...e, label: `${e.label} (โคลนจาก ${src})` })),
+          conflicts: m.provenance.conflicts ? [...m.provenance.conflicts] : undefined,
+        }
+      : undefined,
+  }));
+}
+
+export interface ProjectArchive {
+  format: 'structboq-project';
+  version: 1;
+  savedAt: string;
+  projectName: string;
+  members: ExtractedMember[];
+  materialSpecs?: MaterialSpecs;
+  factorFParams?: FactorFParams;
+  privatePricing?: PrivatePricingConfig;
+  reviewLog?: ReviewLogEntry[];
+  /** Optional embedded source PDF bytes (base64) so reopening restores the drawing viewer */
+  pdfFileName?: string;
+  pdfBase64?: string;
+  /** Optional per-page interactive gridlines (positions + calibrated distances) */
+  pageGrids?: PageGridMap;
+}
+
+/** Latest work kept in this browser's IndexedDB so a closed tab or crash can be restored (archive without PDF + raw PDF bytes). */
+export interface ProjectBackup {
+  savedAt: string;
+  projectName: string;
+  memberCount: number;
+  /** serializeProjectArchive output without pdfBase64 */
+  raw: string;
+  pdfFileName?: string;
+  /** old backups: the drawing inline (newer ones keep it once in the PDF store under pdfKey) */
+  pdfBytes?: Uint8Array;
+  pdfKey?: string;
+}
+
+/** Drawings in the backup PDF store that no backup slot points to any more. */
+export const unusedBackupPdfs = (backups: (ProjectBackup | undefined)[], keys: string[]) => {
+  const used = new Set(backups.map(b => b?.pdfKey));
+  return keys.filter(k => !used.has(k));
+};
+
+/** Chunked Uint8Array -> base64 (safe for multi-MB PDFs without call-stack overflow). */
+export function bytesToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(bin);
+}
+
+/** Base64 -> ArrayBuffer for PDF.js loadPdf(). */
+export function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function serializeProjectArchive(data: Omit<ProjectArchive, 'format' | 'version' | 'savedAt'>): string {
+  const archive: ProjectArchive = {
+    format: 'structboq-project',
+    version: 1,
+    savedAt: new Date().toISOString(),
+    ...data,
+  };
+  return JSON.stringify(archive, null, 2);
+}
+
+export function parseProjectArchive(raw: string): ProjectArchive {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('ไฟล์โปรเจกต์ไม่ใช่ JSON ที่ถูกต้อง');
+  }
+  if (!parsed || parsed.format !== 'structboq-project' || parsed.version !== 1) {
+    throw new Error('ไม่รองรับรูปแบบไฟล์โปรเจกต์นี้ (ต้องเป็น .structboq.json v1)');
+  }
+  if (!Array.isArray(parsed.members)) {
+    throw new Error('ไฟล์โปรเจกต์ไม่มีรายการชิ้นส่วน (members)');
+  }
+  const validTypes = new Set(['FOOTING', 'COLUMN', 'BEAM', 'SLAB', 'STAIR', 'WALL', 'DOOR', 'WINDOW', 'FINISH']);
+  for (let i = 0; i < parsed.members.length; i++) {
+    const m = parsed.members[i];
+    if (!m || typeof m.tag !== 'string' || !m.tag.trim() || !validTypes.has(m.memberType)) {
+      throw new Error(`ชิ้นส่วนลำดับที่ ${i + 1} มีข้อมูล tag หรือ memberType ไม่ถูกต้อง`);
+    }
+  }
+  if (parsed.privatePricing && typeof parsed.privatePricing === 'object') {
+    const p = parsed.privatePricing;
+    parsed.privatePricing = {
+      mode: p.mode === 'private' ? 'private' : 'gov',
+      overheadPct: clampPct(Number(p.overheadPct)),
+      profitPct: clampPct(Number(p.profitPct)),
+      vatPct: clampPct(Number(p.vatPct)),
+    };
+  }
+  return parsed as ProjectArchive;
+}
+
+export interface GridAxisLine {
+  label: string;
+  /** Normalized coordinate on THIS page: 0..1 (x for vertical, y for horizontal) */
+  pos: number;
+  /** Real-world cumulative distance from the first line in meters */
+  offsetM: number;
+  /** From a bubble crop: true = sits on the gridline drawn on the sheet, false = only the bubble middle was found */
+  onDrawnLine?: boolean;
+}
+
+export interface PageGrid {
+  /** Vertical gridlines (e.g. 1, 2, 3) sorted left-to-right */
+  x: GridAxisLine[];
+  /** Horizontal gridlines (e.g. A, B, C, D) sorted top-to-bottom */
+  y: GridAxisLine[];
+}
+
+export type PageGridMap = Record<number, PageGrid>;
+
+const clamp01 = (v: number) => Math.max(0.02, Math.min(0.98, Number(v.toFixed(4))));
+
+/** Create a starter gridline layout so users can align immediately on any PDF page (even without OCR). */
+// spacing stays 0 (shown as "?") until the user enters a distance: no guessed bay size
+export function createDefaultPageGrid(): PageGrid {
+  return {
+    x: [
+      { label: '1', pos: 0.25, offsetM: 0 },
+      { label: '2', pos: 0.5, offsetM: 0 },
+      { label: '3', pos: 0.75, offsetM: 0 },
+    ],
+    y: [
+      { label: 'A', pos: 0.25, offsetM: 0 },
+      { label: 'B', pos: 0.42, offsetM: 0 },
+      { label: 'C', pos: 0.58, offsetM: 0 },
+      { label: 'D', pos: 0.75, offsetM: 0 },
+    ],
+  };
+}
+
+/** Deep clone a PageGrid when copying layout from another page. */
+export function copyGridToPage(source: PageGrid): PageGrid {
+  return {
+    x: source.x.map(l => ({ ...l })),
+    y: source.y.map(l => ({ ...l })),
+  };
+}
+
+/**
+ * Grid bubbles inside a box the user dragged over one row (axis 'x') or column (axis 'y') of bubbles.
+ * `dark` is the box's pixels, 1 = ink, row by row (w x h). Returns, in box pixels, each bubble's middle along the axis
+ * (`c`, pixel centres at i + 0.5), its radius `r` and its middle across the box (`across`).
+ * A line across the box at a ring cuts ink at least twice (both arcs) whatever the ink weight, so candidates are the
+ * stretches cut 2+ times. Each must be round: ink on a circle of about its half width all around, at the best spot
+ * across the box. The circle's middle is the center whatever the digit inside leans to; dimension text, ticks and
+ * lines between the bubbles are not round and are dropped.
+ */
+export function detectBubblesInCrop(dark: Uint8Array, w: number, h: number, axis: 'x' | 'y'): { c: number; r: number; across: number }[] {
+  const n = axis === 'x' ? w : h;
+  const m = axis === 'x' ? h : w;
+  if (n < 8 || m < 4) return [];
+  const at = (i: number, j: number) => (i < 0 || j < 0 || i >= n || j >= m ? 0 : axis === 'x' ? dark[j * w + i] : dark[i * w + j]);
+  const cuts = new Array<number>(n).fill(0);
+  for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) if (at(i, j) && !at(i, j - 1)) cuts[i]++;
+  const mergeGap = Math.max(1, Math.round(n * 0.01)); // a broken arc on a scan
+  const runs: [number, number][] = [];
+  for (let i = 0, start = -1; i <= n; i++) {
+    const on = i < n && cuts[i] >= 2;
+    if (on && start === -1) start = i;
+    if (!on && start !== -1) {
+      const prev = runs[runs.length - 1];
+      if (prev && start - prev[1] - 1 <= mergeGap) prev[1] = i - 1;
+      else runs.push([start, i - 1]);
+      start = -1;
+    }
+  }
+  // ink near the circle, at 24 points; the ring line is about 1/40 of the radius thick or more
+  const nearInk = (i: number, j: number, t: number) => {
+    for (let di = -t; di <= t; di++) for (let dj = -t; dj <= t; dj++) if (at(Math.round(i) + di, Math.round(j) + dj)) return true;
+    return false;
+  };
+  const round = (c: number, r: number) => {
+    const t = Math.max(1, Math.round(r / 12));
+    let best = 0, bestJ = 0;
+    for (let cj = Math.ceil(r); cj <= m - 1 - r; cj++) {
+      let hit = 0;
+      for (let k = 0; k < 24; k++) if (nearInk(c + r * Math.cos((k * Math.PI) / 12), cj + r * Math.sin((k * Math.PI) / 12), t)) hit++;
+      if (hit / 24 > best) { best = hit / 24; bestJ = cj; }
+    }
+    return [best, bestJ];
+  };
+  const found: { c: number; r: number; across: number }[] = [];
+  for (const [a, b] of runs) {
+    if (b - a < 4) continue;
+    // the run may hold a line end or tick next to the ring: fit the circle near its middle and half width
+    const step = Math.max(1, Math.round((b - a) / 50));
+    let best = 0, fit = { c: 0, r: 0, across: 0 };
+    for (let dc = -2 * step; dc <= 2 * step; dc += step) for (let dr = -2 * step; dr <= step; dr += step) {
+      const c = (a + b) / 2 + dc, r = (b - a) / 2 + dr;
+      if (r < 2) continue;
+      const [sc, cj] = round(c, r);
+      if (sc > best) { best = sc; fit = { c: c + 0.5, r, across: cj + 0.5 }; }
+    }
+    if (best >= 0.8) found.push(fit);
+  }
+  return found;
+}
+
+/**
+ * The gridline drawn from a bubble: within the bubble's radius `r` of its middle `c` (pixels along the axis), the
+ * pixel lines that stay inked over most of the stretch from the ring edge out to 5 radii on either side. Dash-dot
+ * gridlines pass (about 70% ink). Returns the middle of that line's thickness, or null when no gridline is drawn there.
+ */
+export function snapToDrawnLine(dark: Uint8Array, w: number, h: number, axis: 'x' | 'y', c: number, across: number, r: number): number | null {
+  const n = axis === 'x' ? w : h;
+  const m = axis === 'x' ? h : w;
+  const at = (i: number, j: number) => (i < 0 || j < 0 || i >= n || j >= m ? 0 : axis === 'x' ? dark[j * w + i] : dark[i * w + j]);
+  const inkShare = (i: number) => {
+    let best = 0;
+    for (const dir of [-1, 1]) {
+      const from = Math.round(across + dir * (r + 2));
+      const len = Math.min(Math.round(5 * r), dir > 0 ? m - 1 - from : from);
+      if (len < r) continue; // too little of the sheet around the bubble to tell
+      let ink = 0;
+      for (let k = 0; k <= len; k++) ink += at(i, from + dir * k);
+      best = Math.max(best, ink / (len + 1));
+    }
+    return best;
+  };
+  // each band of inked pixel lines is one drawn line; keep the one nearest the bubble middle
+  let best: number | null = null;
+  for (let i = Math.floor(c - r), hi = Math.ceil(c + r); i <= hi; i++) {
+    if (inkShare(i) < 0.5) continue;
+    let j = i;
+    while (j + 1 <= hi && inkShare(j + 1) >= 0.5) j++;
+    const mid = (i + j) / 2 + 0.5;
+    if (best === null || Math.abs(mid - c) < Math.abs(best - c)) best = mid;
+    i = j;
+  }
+  return best;
+}
+
+/** Merge newly cropped bubble positions into an existing (or empty) PageGrid axis. */
+export function mergeDetectedGridAxis(
+  prev: PageGrid | undefined,
+  axis: 'x' | 'y',
+  positions: number[],
+  onDrawnLine?: boolean[],
+): PageGrid {
+  const order = positions.map((_, i) => i).sort((a, b) => positions[a] - positions[b]);
+  const sorted = order.map(i => positions[i]);
+  const old = prev?.[axis];
+  // the same bubbles cropped again (to centre the lines): keep the names and distances already entered
+  const keep = old && old.length === sorted.length ? [...old].sort((a, b) => a.pos - b.pos) : null;
+  // spacing is unknown until the user enters a distance: offsets stay 0 (shown as "?"), never a guessed 3 m bay
+  const lines: GridAxisLine[] = sorted.map((pos, i) => ({
+    label: keep ? keep[i].label : axis === 'x' ? String(i + 1) : String.fromCharCode(65 + (i % 26)),
+    pos: clamp01(pos),
+    offsetM: keep ? keep[i].offsetM : 0,
+    ...(onDrawnLine ? { onDrawnLine: onDrawnLine[order[i]] } : {}),
+  }));
+  return {
+    x: axis === 'x' ? lines : (prev?.x ? prev.x.map(l => ({ ...l })) : []),
+    y: axis === 'y' ? lines : (prev?.y ? prev.y.map(l => ({ ...l })) : []),
+  };
+}
+
+/** Shift all gridlines on a single page by (dx, dy) in normalized [0..1] coordinates. */
+export function shiftPageGrid(grid: PageGrid, dx: number, dy: number): PageGrid {
+  return {
+    x: grid.x.map(l => ({ ...l, pos: clamp01(l.pos + dx) })).sort((a, b) => a.pos - b.pos),
+    y: grid.y.map(l => ({ ...l, pos: clamp01(l.pos + dy) })).sort((a, b) => a.pos - b.pos),
+  };
+}
+
+/**
+ * Calibrate real-world gridline spacing by selecting two lines on the same axis and entering distanceM.
+ * - rescaleAll = true (default): computes meters/pixel from the selected pair and rescales EVERY line on that axis proportionally.
+ * - rescaleAll = false (adjacent pair only): sets exact span between those two lines and shifts subsequent offsets
+ *   (falls back to rescaling when the axis has no spacing yet).
+ */
+export function calibrateGridPairDistance(
+  grid: PageGrid,
+  axis: 'x' | 'y',
+  idxA: number,
+  idxB: number,
+  distanceM: number,
+  rescaleAll = true,
+): PageGrid {
+  if (!Number.isFinite(distanceM) || distanceM <= 0) return grid;
+  const lines = grid[axis].map(l => ({ ...l })).sort((a, b) => a.pos - b.pos);
+  const lo = Math.min(idxA, idxB);
+  const hi = Math.max(idxA, idxB);
+  if (lo < 0 || hi >= lines.length || lo === hi) return grid;
+
+  // an axis with no spacing yet (all offsets equal) can only be scaled from the picked pair
+  const calibrated = lines.some(l => l.offsetM !== lines[0].offsetM);
+  if (!rescaleAll && hi - lo === 1 && calibrated) {
+    const oldSpan = Math.abs(lines[hi].offsetM - lines[lo].offsetM);
+    const delta = distanceM - oldSpan;
+    for (let i = hi; i < lines.length; i++) {
+      lines[i].offsetM = Number((lines[i].offsetM + delta).toFixed(3));
+    }
+  } else {
+    const pxSpan = Math.abs(lines[hi].pos - lines[lo].pos);
+    if (pxSpan < 1e-4) return grid;
+    const mPerUnit = distanceM / pxSpan;
+    const basePos = lines[0].pos;
+    for (let i = 0; i < lines.length; i++) {
+      lines[i].offsetM = Number(((lines[i].pos - basePos) * mPerUnit).toFixed(3));
+    }
+  }
+  return axis === 'x' ? { ...grid, x: lines } : { ...grid, y: lines };
+}
+
+/** Fit the reading's grid offsets (m) to page positions from its placed instances; a map is null where it cannot be fitted. */
+function fitReadingGrid(reading?: SheetReading) {
+  const gx = reading?.grid?.x || [];
+  const gy = reading?.grid?.y || [];
+  if (gx.length < 2 || gy.length < 2) return null;
+
+  const xByLabel = new Map(gx.map(m => [m.label.toUpperCase(), m.offset_m]));
+  const yByLabel = new Map(gy.map(m => [m.label.toUpperCase(), m.offset_m]));
+  const xPairs: [number, number][] = [];
+  const yPairs: [number, number][] = [];
+
+  for (const inst of reading?.instances || []) {
+    if (!inst.box_2d || inst.box_2d.length !== 4 || !inst.from_grid) continue;
+    const cx = (inst.box_2d[1] + inst.box_2d[3]) / 2000;
+    const cy = (inst.box_2d[0] + inst.box_2d[2]) / 2000;
+    const parts = inst.from_grid.toUpperCase().split('/');
+    if (parts.length !== 2) continue;
+    if (!inst.to_grid || inst.to_grid === inst.from_grid) {
+      const xo = xByLabel.get(parts[0]) ?? xByLabel.get(parts[1]);
+      const yo = yByLabel.get(parts[1]) ?? yByLabel.get(parts[0]);
+      if (xo !== undefined) xPairs.push([xo, cx]);
+      if (yo !== undefined) yPairs.push([yo, cy]);
+    }
+  }
+
+  const fitAxis = (pairs: [number, number][]) => {
+    if (pairs.length < 2) return null;
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (const [m, p] of pairs) { sx += m; sy += p; sxx += m * m; sxy += m * p; }
+    const n = pairs.length;
+    const den = n * sxx - sx * sx;
+    if (Math.abs(den) < 1e-6) return null;
+    const a = (n * sxy - sx * sy) / den;
+    const b = (sy - a * sx) / n;
+    if (Math.abs(a) < 1e-4) return null;
+    return (offsetM: number) => a * offsetM + b;
+  };
+  return { gx, gy, mapX: fitAxis(xPairs), mapY: fitAxis(yPairs) };
+}
+
+const gridFromMaps = (gx: { label: string; offset_m: number }[], gy: { label: string; offset_m: number }[], mapX: (m: number) => number, mapY: (m: number) => number): PageGrid => ({
+  x: gx.map(m => ({ label: m.label, pos: clamp01(mapX(m.offset_m)), offsetM: m.offset_m })).sort((a, b) => a.pos - b.pos),
+  y: gy.map(m => ({ label: m.label, pos: clamp01(mapY(m.offset_m)), offsetM: m.offset_m })).sort((a, b) => a.pos - b.pos),
+});
+
+/** Build an editable PageGrid from an OCR SheetReading (using placed instances to map meters -> page pos). */
+export function seedPageGridFromReading(reading?: SheetReading): PageGrid | null {
+  const fit = fitReadingGrid(reading);
+  if (!fit) return null;
+  // unfitted axis: spread its lines evenly so the user can drag them into place
+  const fallbackMap = (arr: { offset_m: number }[]) => {
+    const min = Math.min(...arr.map(a => a.offset_m));
+    const max = Math.max(...arr.map(a => a.offset_m));
+    const span = Math.max(1e-3, max - min);
+    return (offsetM: number) => 0.18 + ((offsetM - min) / span) * 0.64;
+  };
+  return gridFromMaps(fit.gx, fit.gy, fit.mapX || fallbackMap(fit.gx), fit.mapY || fallbackMap(fit.gy));
+}
+
+/** Snap a normalized (x, y) click directly against an interactive PageGrid. */
+export function snapPointToPageGrid(
+  point: { x: number; y: number },
+  grid?: PageGrid,
+  memberType?: string,
+): GridSnapResult | null {
+  if (!grid || grid.x.length < 2 || grid.y.length < 2) return null;
+  const xs = [...grid.x].sort((a, b) => a.pos - b.pos);
+  const ys = [...grid.y].sort((a, b) => a.pos - b.pos);
+  const nearX = [...xs].sort((a, b) => Math.abs(a.pos - point.x) - Math.abs(b.pos - point.x))[0];
+  const nearY = [...ys].sort((a, b) => Math.abs(a.pos - point.y) - Math.abs(b.pos - point.y))[0];
+
+  if (memberType === 'BEAM') {
+    const dx = Math.abs(nearX.pos - point.x);
+    const dy = Math.abs(nearY.pos - point.y);
+    if (dy < 0.045 && dx >= 0.02) {
+      const i = xs.findIndex((m, k) => k < xs.length - 1 && point.x >= m.pos && point.x <= xs[k + 1].pos);
+      if (i >= 0) {
+        const a = xs[i], b = xs[i + 1];
+        return {
+          gridLocation: `${a.label}/${nearY.label}-${b.label}/${nearY.label}`,
+          x: (a.pos + b.pos) / 2,
+          y: nearY.pos,
+          spanM: Number(Math.abs(b.offsetM - a.offsetM).toFixed(3)),
+        };
+      }
+    }
+    if (dx < 0.045 && dy >= 0.02) {
+      const j = ys.findIndex((m, k) => k < ys.length - 1 && point.y >= m.pos && point.y <= ys[k + 1].pos);
+      if (j >= 0) {
+        const a = ys[j], b = ys[j + 1];
+        return {
+          gridLocation: `${nearX.label}/${a.label}-${nearX.label}/${b.label}`,
+          x: nearX.pos,
+          y: (a.pos + b.pos) / 2,
+          spanM: Number(Math.abs(b.offsetM - a.offsetM).toFixed(3)),
+        };
+      }
+    }
+  }
+
+  if (Math.hypot(nearX.pos - point.x, nearY.pos - point.y) <= 0.07) {
+    return { gridLocation: `${nearX.label}/${nearY.label}`, x: nearX.pos, y: nearY.pos };
+  }
+  return null;
+}
+
+/** Recompute beam lengths on a page when the user calibrates its gridline distances. */
+export function applyGridSpansToMembers(
+  members: ExtractedMember[],
+  grid: PageGrid,
+  page: number,
+  axis?: 'x' | 'y',
+): { index: number; patch: Partial<ExtractedMember> }[] {
+  // only the calibrated axis: the other one may still hold no or stale spacing
+  const xMap = new Map(axis === 'y' ? [] : grid.x.map(l => [l.label.toUpperCase(), l.offsetM]));
+  const yMap = new Map(axis === 'x' ? [] : grid.y.map(l => [l.label.toUpperCase(), l.offsetM]));
+  const updates: { index: number; patch: Partial<ExtractedMember> }[] = [];
+
+  for (let i = 0; i < members.length; i++) {
+    const m = members[i];
+    if (m.memberType !== 'BEAM' || !m.gridLocation) continue;
+    const onPage = !m.provenance?.evidence?.length || m.provenance.evidence.some(e => e.page === page);
+    if (!onPage) continue;
+    // Matches "1/A-2/A", "A/1-A/2", "1/A–2/A"
+    const match = m.gridLocation.toUpperCase().match(/^([A-Z0-9ก-ฮ]+)\/([A-Z0-9ก-ฮ]+)\s*[-–]\s*([A-Z0-9ก-ฮ]+)\/([A-Z0-9ก-ฮ]+)$/);
+    if (!match) continue;
+    const [, a1, a2, b1, b2] = match;
+    let span: number | null = null;
+    if (a2 === b2 && xMap.has(a1) && xMap.has(b1)) span = Math.abs(xMap.get(b1)! - xMap.get(a1)!);
+    else if (a1 === b1 && yMap.has(a2) && yMap.has(b2)) span = Math.abs(yMap.get(b2)! - yMap.get(a2)!);
+    else if (a1 === b1 && xMap.has(a2) && xMap.has(b2)) span = Math.abs(xMap.get(b2)! - xMap.get(a2)!);
+    else if (a2 === b2 && yMap.has(a1) && yMap.has(b1)) span = Math.abs(yMap.get(b1)! - yMap.get(a1)!);
+
+    if (span !== null && span > 0 && Math.abs(span - (m.length || 0)) > 0.001) {
+      updates.push({
+        index: i,
+        patch: {
+          length: Number(span.toFixed(3)),
+          provenance: m.provenance
+            ? { ...m.provenance, fieldSources: { ...m.provenance.fieldSources, length: 'grid' } }
+            : undefined,
+        },
+      });
+    }
+  }
+  return updates;
+}
+
+export interface GridSnapResult {
+  gridLocation: string;
+  x: number;
+  y: number;
+  spanM?: number;
+}
+
+/**
+ * Snap a normalized (x, y) click on a drawing page to the sheet's grid intersections or beam spans.
+ * Uses placed instances on that sheet to map grid offsets (m) to normalized page coordinates.
+ */
+export function snapPointToGrid(
+  point: { x: number; y: number },
+  reading?: SheetReading,
+  memberType?: string,
+): GridSnapResult | null {
+  const fit = fitReadingGrid(reading);
+  if (!fit?.mapX || !fit.mapY) return null;
+  return snapPointToPageGrid(point, gridFromMaps(fit.gx, fit.gy, fit.mapX, fit.mapY), memberType);
+}
+
+/** Create a new member instance placed by clicking on a 2D PDF plan at normalized (x, y) in [0..1]. */
+export function createPlacedMember(
+  template: ExtractedMember,
+  page: number,
+  point: { x: number; y: number },
+  level?: string,
+  reading?: SheetReading,
+  pageGrid?: PageGrid,
+): ExtractedMember {
+  const snapped = snapPointToPageGrid(point, pageGrid, template.memberType) || snapPointToGrid(point, reading, template.memberType);
+  const x = Math.max(0.02, Math.min(0.98, snapped ? snapped.x : point.x));
+  const y = Math.max(0.02, Math.min(0.98, snapped ? snapped.y : point.y));
+  const pad = 0.018;
+  const bboxNorm: [number, number, number, number] = [
+    Math.max(0, Number((x - pad).toFixed(4))),
+    Math.max(0, Number((y - pad).toFixed(4))),
+    Math.min(1, Number((x + pad).toFixed(4))),
+    Math.min(1, Number((y + pad).toFixed(4))),
+  ];
+  const baseSources = template.provenance?.fieldSources ? { ...template.provenance.fieldSources } : {};
+  return {
+    ...template,
+    count: 1,
+    ...(snapped?.spanM ? { length: snapped.spanM } : {}),
+    gridLocation: snapped ? snapped.gridLocation : `หมุดบนแบบ น.${page} (${Math.round(x * 100)}%,${Math.round(y * 100)}%)`,
+    level: level?.trim() || template.level || 'ชั้น 1',
+    review: undefined,
+    rebarSets: template.rebarSets ? template.rebarSets.map(s => ({ ...s })) : undefined,
+    provenance: {
+      confidence: 0.9,
+      fieldSources: { ...baseSources, count: 'reviewer', ...(snapped?.spanM ? { length: 'grid' as const } : {}) },
+      evidence: [
+        { page, bboxNorm, label: snapped ? `วางบนกริด ${snapped.gridLocation}` : `วางบนแบบ ${template.tag}`, text: snapped ? `${template.tag} @ ${snapped.gridLocation}` : template.tag, method: 'manual' },
+        ...(template.provenance?.evidence || []).filter(e => e.label.startsWith('แบบขยาย')).slice(0, 1),
+      ],
+    },
+  };
+}
+
+export interface ProjectQaSummary {
+  steelRatioKgPerM3: number | null;
+  steelStatus: 'ok' | 'low' | 'high' | 'empty';
+  missingDimCount: number;
+  zeroCostCount: number;
+  pendingReviewCount: number;
+  /** items whose volume per piece is far above the median of their member type (a hint to look, not an engineering limit) */
+  outlierTags: string[];
+  warnings: string[];
+}
+
+/** Per-piece volume above this multiple of its member type's median is flagged; needs OUTLIER_MIN_ITEMS of that type. Heuristic, not a code value. */
+export const OUTLIER_FACTOR = 5;
+export const OUTLIER_MIN_ITEMS = 5;
+
+/** Pre-export project-wide QA check (steel-to-concrete ratio 60-160 kg/m3, missing dims/prices). */
+export function evaluateProjectQa(result: BOQProjectResult): ProjectQaSummary {
+  const active = result.items.filter(it => it.status !== 'REJECTED' && it.review?.status !== 'rejected');
+  const vol = result.totalConcreteVolumeM3 || 0;
+  const rebar = result.totalRebarWeightKg || 0;
+  const ratio = vol > 0 ? Number((rebar / vol).toFixed(1)) : null;
+  const steelStatus: ProjectQaSummary['steelStatus'] =
+    ratio === null ? 'empty' : ratio < 60 ? 'low' : ratio > 160 ? 'high' : 'ok';
+
+  const missingDimCount = active.filter(it => it.widthM <= 0 || it.depthM <= 0 || it.lengthNetM <= 0).length;
+  const zeroCostCount = active.filter(it => it.volumeNetM3 > 0 && !((it.totalCostThb || 0) > 0)).length;
+  const pendingReviewCount = active.filter(it => it.status === 'NEEDS_REVIEW' && !it.review).length;
+
+  const perPiece = (it: (typeof active)[number]) => it.volumeNetM3 / Math.max(1, it.count || 1);
+  const outlierTags: string[] = [];
+  for (const type of new Set(active.map(it => it.memberType))) {
+    const group = active.filter(it => it.memberType === type && it.volumeNetM3 > 0);
+    if (group.length < OUTLIER_MIN_ITEMS) continue;
+    const sorted = group.map(perPiece).sort((a, b) => a - b);
+    const mid = sorted.length >> 1;
+    const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+    for (const it of group) if (perPiece(it) > OUTLIER_FACTOR * median) outlierTags.push(it.tag);
+  }
+
+  const warnings: string[] = [];
+  if (steelStatus === 'low' && ratio !== null) warnings.push(`อัตราเหล็กเฉลี่ยทั้งอาคารต่ำ (${ratio} กก./ลบ.ม. < 60) — ตรวจว่าลืมถอดเหล็กคาน/ฐานรากหรือไม่`);
+  if (steelStatus === 'high' && ratio !== null) warnings.push(`อัตราเหล็กเฉลี่ยทั้งอาคารสูง (${ratio} กก./ลบ.ม. > 160) — ตรวจปริมาณเหล็กหรือจำนวนชิ้นซ้ำ`);
+  if (missingDimCount > 0) warnings.push(`มี ${missingDimCount} รายการที่มิติไม่ครบ (กว้าง/ลึก/ยาว = 0)`);
+  if (zeroCostCount > 0) warnings.push(`มี ${zeroCostCount} รายการที่ยังไม่มีราคาต่อหน่วย`);
+  if (pendingReviewCount > 0) warnings.push(`มี ${pendingReviewCount} รายการที่ยังรอผู้ตรวจ`);
+  if (outlierTags.length) warnings.push(`ชิ้นใหญ่ผิดปกติ (คอนกรีตต่อชิ้น > ${OUTLIER_FACTOR} เท่าของค่ากลางชนิดเดียวกัน): ${[...new Set(outlierTags)].join(', ')} — ตรวจมิติ/จำนวน`);
+
+  return { steelRatioKgPerM3: ratio, steelStatus, missingDimCount, zeroCostCount, pendingReviewCount, outlierTags, warnings };
+}

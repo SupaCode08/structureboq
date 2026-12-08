@@ -12,7 +12,10 @@ import { DocSourceContext } from './pdf/docContext';
 import type { PdfDoc } from './pdf/browserPipeline';
 import { ReviewWorkspace } from './components/ReviewWorkspace';
 import { ReadingLog, type ReadingLogData } from './components/ReadingLog';
-import { logEntryFor, addEntry, undoEntry, readingSignature, type ReviewLogEntry } from './engine/reviewLog';
+import { logEntryFor, addEntry, undoEntry, latestUndoable, readingSignature, savedReviewState, type ReviewLogEntry } from './engine/reviewLog';
+import { indexedDbStore } from './pdf/pageCache';
+import { base64ToBytes, bytesToBase64, cloneFloorMembers, DEFAULT_PRIVATE_PRICING, evaluateProjectQa, parseProjectArchive, type ProjectArchive, type ProjectBackup, seedPageGridFromReading, serializeProjectArchive, unusedBackupPdfs, type PageGrid, type PageGridMap, type PrivatePricingConfig } from './engine/projectTools';
+import { buildPinnedPdfBlob } from './export/pinnedPdf';
 import { BoqComparison, type BoqState, type DatasetInfo } from './components/BoqComparison';
 import { UploadSection } from './components/UploadSection';
 import { SummaryCards } from './components/SummaryCards';
@@ -38,6 +41,14 @@ import {
   FactorFParams,
   DEFAULT_FACTOR_F_PARAMS,
 } from './engine/qsEngine';
+
+/** the PDF goes into saved/backup projects up to this size so reopening restores the drawing without blowing RAM */
+const MAX_EMBED_PDF = 20 * 1024 * 1024;
+/** last work in this browser (null where IndexedDB is unavailable); one record, key 'last' */
+const backupStore = indexedDbStore<ProjectBackup>('structboq-backup', 'projects');
+const BACKUP_SLOTS = ['last', 'previous'];
+// the drawing is kept once per file here, not copied into every 2 s backup record
+const backupPdfStore = indexedDbStore<Uint8Array>('structboq-backup-pdf', 'pdfs');
 import type { Language } from './utils/translations';
 import { swapDoc as swapSlot, destroyOnError } from './pdf/docLifecycle';
 import { CheckCircle2, XCircle, Info, X, ClipboardCheck } from 'lucide-react';
@@ -57,8 +68,9 @@ export default function App() {
   const [activeMaterialSpecs, setActiveMaterialSpecs] = useState<MaterialSpecs>(DEFAULT_MATERIAL_SPECS);
   const [isMaterialModalOpen, setIsMaterialModalOpen] = useState(false);
 
-  // Factor F Parameters (แบบ ปร.5)
+  // Factor F Parameters (แบบ ปร.5) & Private Pricing Mode
   const [activeFactorFParams, setActiveFactorFParams] = useState<FactorFParams>(DEFAULT_FACTOR_F_PARAMS);
+  const [privatePricing, setPrivatePricing] = useState<PrivatePricingConfig>(DEFAULT_PRIVATE_PRICING);
   const [isFactorFModalOpen, setIsFactorFModalOpen] = useState(false);
 
   // Official Report Print Modal
@@ -70,6 +82,8 @@ export default function App() {
   const [currentProject, setCurrentProject] = useState<BOQProjectResult>(() => computeProject([], '', DEFAULT_MATERIAL_SPECS, DEFAULT_FACTOR_F_PARAMS));
   const [readingLog, setReadingLog] = useState<ReadingLogData | null>(null);
   const [ocrPages, setOcrPages] = useState<any[]>([]);
+  const [pageGrids, setPageGrids] = useState<PageGridMap>({});
+  const [cadPreviewUrl, setCadPreviewUrl] = useState<string | null>(null);
   const [reviewLog, setReviewLog] = useState<ReviewLogEntry[]>([]);
   /** typed reviewer name (kept in this browser) and the opened drawing file as name · SHA-256 prefix */
   const [reviewer, setReviewer] = useState(() => { try { return localStorage.getItem('structboq_reviewer') || ''; } catch { return ''; } });
@@ -87,6 +101,8 @@ export default function App() {
   const stamp = <T,>(x: T): T => ({ ...x, by: reviewer.trim() || undefined, revision });
   /** storage key + the reading the saved review was made on */
   const reviewStore = useRef<{ key: string; base: string } | null>(null);
+  /** the last opened drawing had a review of an earlier reading, now in the 'previous' backup */
+  const staleReview = useRef(false);
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -97,6 +113,8 @@ export default function App() {
   // Source drawing loaded in the browser (pages rendered locally for evidence) and the real BOQ
   const [docId, setDocId] = useState<string | undefined>(undefined);
   const drawingDoc = useRef<{ doc: PdfDoc; key: string } | null>(null);
+  const drawingPdfBytes = useRef<{ name: string; bytes: Uint8Array } | null>(null);
+  const saveFileHandle = useRef<any>(null);
   const boqDoc = useRef<{ doc: PdfDoc; key: string } | null>(null);
   const [docVersion, setDocVersion] = useState(0);
   const [progress, setProgress] = useState<{ message: string; frac: number } | null>(null);
@@ -125,7 +143,7 @@ export default function App() {
 
   /** What the automatic reading produced — a saved review only applies to the same reading. */
   /** Restores reviewer edits, decisions and their history saved for the same drawing in this browser. */
-  const restoreReview = (name: string, members: ExtractedMember[]): { members: ExtractedMember[]; log: ReviewLogEntry[] } => {
+  const restoreReview = (name: string, members: ExtractedMember[]): { members: ExtractedMember[]; log: ReviewLogEntry[]; stale?: boolean } => {
     const key = `structboq_review2::${name}`;
     const base = readingSignature(members);
     reviewStore.current = { key, base };
@@ -133,17 +151,39 @@ export default function App() {
       const raw = localStorage.getItem(key);
       if (!raw) return { members, log: [] };
       const saved = JSON.parse(raw);
-      return saved.base === base ? { members: saved.members, log: saved.log || [] } : { members, log: [] };
+      const state = savedReviewState(saved, members);
+      if (state === 'same') return { members: saved.members, log: saved.log || [] };
+      // a review of an earlier reading of this drawing: the next save overwrites its key, so it goes to the 'previous' backup first
+      if (state === 'stale' && backupStore && saved.members?.length) {
+        backupPdf().then(pdf => backupStore.put('previous', {
+          savedAt: new Date().toISOString(), projectName: `${name.split('#')[0]} (ผลตรวจทานของผลอ่านรุ่นก่อน)`, memberCount: saved.members.length,
+          raw: serializeProjectArchive({ projectName: name.split('#')[0], members: saved.members, reviewLog: saved.log || [] }),
+          ...pdf,
+        })).then(refreshBackupInfo).catch(() => {});
+        return { members, log: [], stale: true };
+      }
+      return { members, log: [] };
     } catch {
       return { members, log: [] };
     }
   };
   const saveReview = (members: ExtractedMember[], log: ReviewLogEntry[]) => {
     if (!reviewStore.current) return;
+    const payload = JSON.stringify({ base: reviewStore.current.base, members, log });
     try {
-      localStorage.setItem(reviewStore.current.key, JSON.stringify({ base: reviewStore.current.base, members, log }));
+      localStorage.setItem(reviewStore.current.key, payload);
     } catch {
-      // storage full or blocked: the review still applies for this session
+      // Prune oldest review entry from another file and retry once before alerting the reviewer
+      try {
+        const otherKeys = Object.keys(localStorage).filter(k => k.startsWith('structboq_review2::') && k !== reviewStore.current!.key);
+        if (otherKeys.length) {
+          localStorage.removeItem(otherKeys[0]);
+          localStorage.setItem(reviewStore.current.key, payload);
+          setNotification({ message: `พื้นที่เบราว์เซอร์เต็ม — ลบผลตรวจทานที่เก็บไว้ของแบบ "${otherKeys[0].slice('structboq_review2::'.length)}" เพื่อเก็บงานนี้ (ถ้ายังต้องใช้ ให้เปิดไฟล์ .structboq.json ของแบบนั้น)`, type: 'info' });
+          return;
+        }
+      } catch { /* fall through to notify */ }
+      setNotification({ message: 'พื้นที่เก็บข้อมูลในเบราว์เซอร์เต็ม — กด "บันทึกโปรเจกต์" เพื่อสำรองผลตรวจทานไว้เป็นไฟล์', type: 'error' });
     }
   };
 
@@ -153,11 +193,11 @@ export default function App() {
     const restored0 = restoreReview(data.reviewKey || data.fileName || label, members0);
     const members = restored0.members;
     setReviewLog(restored0.log);
-    let effectiveSpecs = activeMaterialSpecs;
-    if (data.audit?.material_specs) {
-      effectiveSpecs = normalizeMaterialSpecs({ ...activeMaterialSpecs, ...data.audit.material_specs });
-      setActiveMaterialSpecs(effectiveSpecs);
-    }
+    staleReview.current = !!restored0.stale;
+    const effectiveSpecs = data.audit?.material_specs
+      ? normalizeMaterialSpecs({ ...DEFAULT_MATERIAL_SPECS, ...data.audit.material_specs })
+      : DEFAULT_MATERIAL_SPECS;
+    setActiveMaterialSpecs(effectiveSpecs);
     setActiveMembers(members);
     const result = compute(members, data.datasetName || data.fileName || label, effectiveSpecs, activeFactorFParams);
     const a = data.audit || {};
@@ -181,6 +221,10 @@ export default function App() {
       setBoq({ ...data.boq, docId: data.docId });
       const v = data.boq.variants.find((x: string) => data.boqVariant && x.includes(data.boqVariant)) || data.boq.variants[0];
       setBoqVariant(v);
+    } else {
+      setBoq(null);
+      setBoqVariant('');
+      swapDoc(boqDoc, null);
     }
     setSelectedSampleId('');
     setFilterStatus('ALL');
@@ -188,17 +232,22 @@ export default function App() {
   };
 
   /** Runs the in-browser pipeline on a loaded PDF and shows the result. */
-  const processPdf = async (doc: PdfDoc, fileName: string, opts: { pages?: string; cachedOcr?: any[]; cachedBoqOcr?: any[]; boqVariant?: string; datasetName?: string; footingVariant?: string; reviewKey?: string; abortSignal?: AbortSignal }) => {
+  const processPdf = async (doc: PdfDoc, fileName: string, opts: { pages?: string; cachedOcr?: any[]; cachedBoqOcr?: any[]; boqVariant?: string; datasetName?: string; footingVariant?: string; reviewKey?: string; abortSignal?: AbortSignal; roiPages?: number[] }) => {
     const key = `${fileName}:${Date.now()}`;
     // the shown document changes only once this file was read: a failed read leaves the previous file on screen
-    const out = await destroyOnError(doc, async () => (await pipeline()).extractInBrowser(doc, fileName, { pages: opts.pages, cachedOcr: opts.cachedOcr, cachedBoqOcr: opts.cachedBoqOcr, footingVariant: opts.footingVariant, fileSha: drawingRef.current?.sha256, abortSignal: opts.abortSignal }, (message, frac) => { if (!opts.abortSignal?.aborted) setProgress({ message, frac }); }));
+    const out = await destroyOnError(doc, async () => (await pipeline()).extractInBrowser(doc, fileName, { pages: opts.pages, cachedOcr: opts.cachedOcr, cachedBoqOcr: opts.cachedBoqOcr, footingVariant: opts.footingVariant, fileSha: drawingRef.current?.sha256, abortSignal: opts.abortSignal, roiPages: opts.roiPages }, (message, frac) => { if (!opts.abortSignal?.aborted) setProgress({ message, frac }); }));
     swapDoc(drawingDoc, { doc, key });
-    (window as any).__lastOut = out;
-    console.log('out result:', { ocrPages: out.ocrPages.length, readings: out.readings.length, members: out.members.length, warnings: out.warnings });
     if (out.boq) swapDoc(boqDoc, { doc, key });
     const readPages = new Set(out.readings.map(r => r.page));
     setReadingLog({ readings: out.readings, skipped: out.skipped, emptyPages: out.ocrPages.map(p => p.page).filter(p => !readPages.has(p)), notes: out.mergeNotes, timing: out.timing });
     setOcrPages(out.ocrPages || []);
+    setCadPreviewUrl(null);
+    const seededGrids: PageGridMap = {};
+    for (const r of out.readings) {
+      const g = seedPageGridFromReading(r);
+      if (g) seededGrids[r.page] = g;
+    }
+    setPageGrids(seededGrids);
     setDocVersion(v => v + 1);
     return applyExtraction({
       fileName, datasetName: opts.datasetName, reviewKey: opts.reviewKey, docId: 'local', members: out.members, completeness: out.completeness,
@@ -211,9 +260,12 @@ export default function App() {
     }, fileName);
   };
 
+  /** Opening another drawing replaces the open work; ask once the user has reviewed something. */
+  const keepOpenWork = () => reviewLog.length > 0 && !window.confirm(`เปิดงานใหม่แทนงานที่เปิดอยู่ "${currentProject.projectName || ''}" (ตรวจทานแล้ว ${reviewLog.length} รายการ)? งานเดิมเก็บไว้ที่สำเนาสำรอง (ก่อนหน้า)`);
+
   const handleLoadDataset = async (id: string) => {
     const ds: any = datasets.find(d => d.id === id);
-    if (!ds) return;
+    if (!ds || keepOpenWork()) return;
     setLoadingDatasetId(id);
     drawingRef.current = null;
     try {
@@ -224,10 +276,12 @@ export default function App() {
         ds.boqOcr ? fetch(`${import.meta.env.BASE_URL}${ds.boqOcr}`).then(r => r.json()) : Promise.resolve(null),
       ]);
       const { loadPdf } = await pipeline();
+      drawingPdfBytes.current = { name: ds.pdf.split('/').pop(), bytes: new Uint8Array(pdfBuf.slice(0)) };
+      saveFileHandle.current = null;
       const doc = await loadPdf(pdfBuf);
       const { result, restored } = await processPdf(doc, ds.pdf.split('/').pop(), { cachedOcr: ocr.pages, cachedBoqOcr: boqOcr?.pages, boqVariant: ds.boqVariant, datasetName: ds.name, footingVariant: ds.footingVariant });
       setNotification({
-        message: `${ds.name.split(' — ')[0]}: ${result.totalItemsCount} รายการ · รอตรวจ ${result.needsReviewCount}${restored ? ' · กู้คืนผลตรวจทานเดิม' : ''}`,
+        message: `${ds.name.split(' — ')[0]}: ${result.totalItemsCount} รายการ · รอตรวจ ${result.needsReviewCount}${restored ? ' · กู้คืนผลตรวจทานเดิม' : ''}${staleReview.current ? ' · ผลอ่านเปลี่ยนจากครั้งก่อน: ผลตรวจทานเดิมเก็บไว้ที่สำเนาสำรอง (ก่อนหน้า)' : ''}`,
         type: 'success',
       });
     } catch (err) {
@@ -330,6 +384,7 @@ export default function App() {
 
   // Switch to another preloaded sample
   const handleSelectSample = (sample: SampleProject) => {
+    if (keepOpenWork()) return;
     setSelectedSampleId(sample.id);
     setReadingLog(null);
     setReviewLog([]);
@@ -338,6 +393,10 @@ export default function App() {
     drawingRef.current = null;
     setDocId(undefined);
     swapDoc(drawingDoc, null);
+    drawingPdfBytes.current = null;
+    saveFileHandle.current = null;
+    setPageGrids({});
+    setCadPreviewUrl(null);
     swapDoc(boqDoc, null);
     setBoq(null);
     setCompleteness([]);
@@ -417,7 +476,26 @@ export default function App() {
   };
 
   // Upload of PDF or DXF — read entirely in the browser
-  const handleFileUpload = async (file: File, pages?: string, selection?: PageSelection) => {
+  /** optional step before reading: find the bubble grid of each chosen page (no OCR), show it, and let the user OCR only inside it */
+  const askRoiPages = async (doc: PdfDoc, pages: string | undefined, signal: AbortSignal): Promise<number[]> => {
+    const { parsePageSpec, detectPageGridInBrowser } = await pipeline();
+    const list = parsePageSpec(pages, doc.numPages) ?? Array.from({ length: doc.numPages }, (_, i) => i + 1);
+    const lines: string[] = [], found: number[] = [];
+    for (const [i, p] of list.entries()) {
+      if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+      setProgress({ message: `ตรวจกริดหน้า ${p} (${i + 1}/${list.length})…`, frac: 0.05 + 0.1 * (i / list.length) });
+      const g = await detectPageGridInBrowser(doc, p);
+      const label = (ls: string[]) => ls.map(l => l || '?').join(',');
+      if (!('reason' in g)) found.push(p);
+      lines.push('reason' in g ? `หน้า ${p}: ไม่พบกริด (${g.reason}) → อ่านเต็มหน้า`
+        : `หน้า ${p}: กริด ${g.x.length}×${g.y.length} เส้น · ${label(g.labels.x)} / ${label(g.labels.y)}`);
+    }
+    const ok = window.confirm(`ผลตรวจกริด (ป้ายที่อ่านไม่ออกแสดงเป็น ?)\n\n${lines.join('\n')}\n\nตกลง = OCR เฉพาะในกรอบกริด (เร็วขึ้น แต่หมายเหตุนอกกรอบและกรอบชื่อแบบด้านข้างจะไม่ถูกอ่าน) · ยกเลิก = อ่านเต็มหน้าตามปกติ`);
+    return ok ? found : [];
+  };
+
+  const handleFileUpload = async (file: File, pages?: string, selection?: PageSelection, trackGrid = false) => {
+    if (keepOpenWork()) return;
     setIsProcessing(true);
     setNotification(null);
     const ac = new AbortController();
@@ -436,29 +514,41 @@ export default function App() {
       const ext = file.name.split('.').pop()?.toLowerCase();
       let outcome: { result: BOQProjectResult; restored: boolean };
       let foundBoq = false;
-      if (ext === 'dxf') {
-        const { parseDxf } = await import('./pdf/dxfParser');
-        const r = parseDxf(await file.text(), file.name);
+      if (ext === 'dxf' || ext === 'dwg') {
+        if (ext === 'dwg') setProgress({ message: 'กำลังแปลงไฟล์ DWG ในเบราว์เซอร์ (WASM)…', frac: 0.25 });
+        const { parseDxf, renderCadPreviewUrl } = await import('./pdf/dxfParser');
+        const r = ext === 'dwg'
+          ? await (await import('./pdf/dwgParser')).parseDwg(await file.arrayBuffer(), file.name)
+          : parseDxf(await file.text(), file.name);
         swapDoc(drawingDoc, null);
+        drawingPdfBytes.current = null;
+        saveFileHandle.current = null;
+        setPageGrids({});
         setReadingLog(null);
+        const cadUrl = renderCadPreviewUrl(r.preview);
+        setCadPreviewUrl(cadUrl);
         outcome = applyExtraction({
           fileName: file.name, reviewKey, members: r.members, completeness: [], mergeNotes: [],
-          audit: { file_name: file.name, file_type: 'DXF', page_or_layer_count: r.layerCount, detected_unit: r.unit, warnings: r.warnings },
+          audit: { file_name: file.name, file_type: ext === 'dwg' ? 'DWG' : 'DXF', page_or_layer_count: r.layerCount, detected_unit: r.unit, warnings: r.warnings },
         }, file.name);
-        setDocId(undefined);
+        setDocId(cadUrl ? 'cad' : undefined);
+        if (cadUrl) setActiveTab('review');
       } else {
         setProgress({ message: 'เปิดไฟล์ PDF…', frac: 0.02 });
         const { loadPdf } = await pipeline();
-        const doc = await loadPdf(await file.arrayBuffer());
-
-        outcome = await processPdf(doc, file.name, { pages, reviewKey, abortSignal: ac.signal });
+        const rawBuf = await file.arrayBuffer();
+        drawingPdfBytes.current = { name: file.name, bytes: new Uint8Array(rawBuf.slice(0)) };
+        saveFileHandle.current = null;
+        const doc = await loadPdf(rawBuf);
+        const roiPages = trackGrid ? await askRoiPages(doc, pages, ac.signal) : undefined;
+        outcome = await processPdf(doc, file.name, { pages, reviewKey, abortSignal: ac.signal, roiPages });
         foundBoq = !!boqDoc.current && boqDoc.current.doc === doc;
       }
       finished = true;
       const { result, restored } = outcome;
       setRevision(rev);
       setNotification({
-        message: `${file.name}: ${result.totalItemsCount} รายการ · รอตรวจ ${result.needsReviewCount}${foundBoq ? ' · พบ BOQ ปร.4 ในไฟล์' : ''}${restored ? ' · กู้คืนผลตรวจทานเดิม' : ''}`,
+        message: `${file.name}: ${result.totalItemsCount} รายการ · รอตรวจ ${result.needsReviewCount}${foundBoq ? ' · พบ BOQ ปร.4 ในไฟล์' : ''}${restored ? ' · กู้คืนผลตรวจทานเดิม' : ''}${staleReview.current ? ' · ผลอ่านเปลี่ยนจากครั้งก่อน: ผลตรวจทานเดิมเก็บไว้ที่สำเนาสำรอง (ก่อนหน้า)' : ''}`,
         type: result.totalItemsCount ? 'success' : 'info',
       });
     } catch (err) {
@@ -467,7 +557,6 @@ export default function App() {
         return;
       }
       console.error('File reading failed', err);
-      (window as any).__lastError = (err as any)?.stack || String(err);
       setNotification({
         message: `อ่านแบบไม่สำเร็จ: ${(err as Error).message}`,
         type: 'error',
@@ -480,9 +569,286 @@ export default function App() {
     }
   };
 
+  const archiveData = () => ({
+    projectName: currentProject.projectName || 'structboq',
+    members: activeMembers,
+    materialSpecs: activeMaterialSpecs,
+    factorFParams: activeFactorFParams,
+    privatePricing,
+    reviewLog,
+    ...(Object.keys(pageGrids).length ? { pageGrids } : {}),
+  });
+  const embeddablePdf = () => {
+    const pdfRec = drawingPdfBytes.current;
+    return pdfRec && pdfRec.bytes.length <= MAX_EMBED_PDF ? pdfRec : null;
+  };
+
+  const handleSaveProject = async () => {
+    if (!activeMembers.length) return;
+    const embedPdf = embeddablePdf();
+    const raw = serializeProjectArchive({
+      ...archiveData(),
+      ...(embedPdf ? { pdfFileName: embedPdf.name, pdfBase64: bytesToBase64(embedPdf.bytes) } : {}),
+    });
+    const suggestedName = `${(currentProject.projectName || 'project').replace(/[\\/:*?"<>|]+/g, '_')}.structboq.json`;
+    try {
+      const picker = (window as any).showSaveFilePicker;
+      if (typeof picker === 'function') {
+        const handle = saveFileHandle.current || await picker({
+          suggestedName,
+          types: [{ description: 'StructBOQ Project', accept: { 'application/json': ['.structboq.json', '.json'] } }],
+        });
+        saveFileHandle.current = handle;
+        const writable = await handle.createWritable();
+        await writable.write(raw);
+        await writable.close();
+        setNotification({ message: `บันทึก ${suggestedName}${embedPdf ? ' (รวมไฟล์แบบ PDF)' : ''} แล้ว`, type: 'success' });
+        return;
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
+      saveFileHandle.current = null;
+    }
+    const blob = new Blob([raw], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = suggestedName;
+    a.click();
+    URL.revokeObjectURL(url);
+    setNotification({ message: `บันทึกไฟล์โปรเจกต์${embedPdf ? ' (รวมไฟล์แบบ PDF)' : ''} แล้ว`, type: 'success' });
+  };
+
+  // Backup: 2 s after the last change, keep the whole project (and its PDF) in this browser
+  // two slots: opening another project moves the old backup to 'previous' instead of overwriting it
+  const [backupInfo, setBackupInfo] = useState<{ slot: string; savedAt: string; projectName: string; memberCount: number }[]>([]);
+  const refreshBackupInfo = () => {
+    if (!backupStore) return;
+    Promise.all(BACKUP_SLOTS.map(slot => backupStore.get(slot).then(b => (b ? { slot, savedAt: b.savedAt, projectName: b.projectName, memberCount: b.memberCount } : null))))
+      .then(list => setBackupInfo(list.filter(x => x !== null)))
+      .catch(() => {});
+  };
+  useEffect(refreshBackupInfo, []);
+  /** Store the open drawing in the backup PDF store once (per loaded file) and give the record's pointer to it. */
+  const storedPdf = useRef<{ bytes: Uint8Array; key: string } | null>(null);
+  const backupPdf = async (): Promise<Pick<ProjectBackup, 'pdfFileName' | 'pdfKey'>> => {
+    const pdf = embeddablePdf();
+    if (!pdf || !backupPdfStore) return {};
+    if (storedPdf.current?.bytes !== pdf.bytes) {
+      const key = `${Date.now()}:${pdf.name}`;
+      await backupPdfStore.put(key, pdf.bytes);
+      storedPdf.current = { bytes: pdf.bytes, key };
+    }
+    return { pdfFileName: pdf.name, pdfKey: storedPdf.current.key };
+  };
+  const pruneBackupPdfs = async () => {
+    if (!backupStore || !backupPdfStore) return;
+    const backups = await Promise.all(BACKUP_SLOTS.map(s => backupStore.get(s)));
+    for (const k of unusedBackupPdfs(backups, await backupPdfStore.keys())) await backupPdfStore.delete(k);
+  };
+  useEffect(() => {
+    if (!activeMembers.length || !backupStore) return;
+    const t = setTimeout(() => {
+      const base = {
+        savedAt: new Date().toISOString(),
+        projectName: currentProject.projectName || 'structboq',
+        memberCount: activeMembers.length,
+        raw: serializeProjectArchive(archiveData()),
+      };
+      let rec: ProjectBackup;
+      backupPdf()
+        .then(pdf => { rec = { ...base, ...pdf }; return backupStore.get('last'); })
+        .then(old => (old && old.projectName !== rec.projectName ? backupStore.put('previous', old) : undefined))
+        .then(() => backupStore.put('last', rec))
+        .then(pruneBackupPdfs)
+        .then(refreshBackupInfo)
+        .catch(() => { /* storage full or blocked: Ctrl+S still saves a file */ });
+    }, 2000);
+    return () => clearTimeout(t);
+  }, [activeMembers, reviewLog, pageGrids, activeMaterialSpecs, activeFactorFParams, privatePricing]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && activeMembers.length > 0) {
+        e.preventDefault();
+        void handleSaveProject();
+      }
+      // Ctrl+Z undoes the newest review action — but not while typing, where it undoes the text
+      const t = e.target as HTMLElement | null;
+      const typing = !!t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && !typing && reviewLog.some(x => !x.undoneAt)) {
+        e.preventDefault();
+        const last = latestUndoable(reviewLog, activeMembers.length);
+        if (last) handleUndo(last.id);
+        else setNotification({ message: 'ย้อนรายการล่าสุดด้วย Ctrl+Z ไม่ได้ — ดูที่แท็บประวัติ', type: 'info' });
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  const handleImportProject = async (file: File) => {
+    if (keepOpenWork()) return;
+    try {
+      await openArchive(parseProjectArchive(await file.text()), file.name);
+    } catch (err) {
+      setNotification({ message: 'เปิดไฟล์โปรเจกต์ไม่สำเร็จ: ' + (err as Error).message, type: 'error' });
+    }
+  };
+
+  const handleRestoreBackup = async (slot: string) => {
+    try {
+      const b = await backupStore?.get(slot);
+      if (!b) return;
+      if (activeMembers.length > 0 && !window.confirm(`แทนที่งานที่เปิดอยู่ด้วยสำเนาสำรอง "${b.projectName}" (${new Date(b.savedAt).toLocaleString('th-TH')})?`)) return;
+      const pdfBytes = b.pdfBytes ?? (b.pdfKey ? await backupPdfStore?.get(b.pdfKey) : undefined);
+      await openArchive(parseProjectArchive(b.raw), b.pdfFileName || b.projectName, pdfBytes);
+    } catch (err) {
+      setNotification({ message: 'กู้คืนสำเนาสำรองไม่สำเร็จ: ' + (err as Error).message, type: 'error' });
+    }
+  };
+
+  /** pdfBytes, when given, is the drawing (a backup keeps raw bytes instead of base64) */
+  const openArchive = async (archive: ProjectArchive, fileName: string, pdfBytes?: Uint8Array) => {
+    const specs = archive.materialSpecs ? normalizeMaterialSpecs(archive.materialSpecs) : DEFAULT_MATERIAL_SPECS;
+    const ff = archive.factorFParams || DEFAULT_FACTOR_F_PARAMS;
+    const priv = archive.privatePricing || DEFAULT_PRIVATE_PRICING;
+    setActiveMaterialSpecs(specs);
+    setActiveFactorFParams(ff);
+    setPrivatePricing(priv);
+    setActiveMembers(archive.members);
+    setReviewLog(archive.reviewLog || []);
+    setPageGrids(archive.pageGrids || {});
+    setCadPreviewUrl(null);
+    reviewStore.current = null;
+    drawingRef.current = null;
+    saveFileHandle.current = null;
+    setRevision(undefined);
+    setReadingLog(null);
+    setBoq(null);
+    setBoqVariant('');
+    swapDoc(boqDoc, null);
+    setCompleteness([]);
+
+    let restoredPdf = false;
+    if (pdfBytes || archive.pdfBase64) {
+      try {
+        const bytes = pdfBytes ?? base64ToBytes(archive.pdfBase64!);
+        const { loadPdf } = await pipeline();
+        const doc = await loadPdf(bytes.slice().buffer);
+        drawingPdfBytes.current = { name: archive.pdfFileName || fileName, bytes };
+        swapDoc(drawingDoc, { doc, key: `${archive.pdfFileName || fileName}:${Date.now()}` });
+        setDocVersion(v => v + 1);
+        setDocId('local');
+        restoredPdf = true;
+      } catch {
+        drawingPdfBytes.current = null;
+        swapDoc(drawingDoc, null);
+        setDocId(undefined);
+      }
+    } else {
+      drawingPdfBytes.current = null;
+      swapDoc(drawingDoc, null);
+      setDocId(undefined);
+    }
+
+    const computed = compute(archive.members, archive.projectName, specs, ff);
+    computed.audit = { fileName: archive.pdfFileName || fileName, fileType: restoredPdf ? 'StructBOQ Project (+ PDF)' : 'StructBOQ Project (.json)', isScanned: false, pageOrLayerCount: 0, detectedUnit: 'm', entitiesParsed: archive.members.length, warnings: [], materialSpecs: specs };
+    setCurrentProject(computed);
+    setActiveTab('review');
+    setNotification({ message: `เปิดโปรเจกต์ ${archive.projectName} (${archive.members.length} ชิ้นส่วน${restoredPdf ? ' + แบบ PDF' : ''}) แล้ว`, type: 'success' });
+  };
+
+  /** QA gate: list what to check before an export; the reviewer may still export (a signal, not a block) */
+  const passQaGate = () => {
+    const qa = evaluateProjectQa(currentProject);
+    return !qa.warnings.length || window.confirm(`ตรวจก่อน Export — พบ ${qa.warnings.length} ข้อควรเช็ก:\n\n• ${qa.warnings.join('\n• ')}\n\nOK = Export ต่อ · Cancel = กลับไปแก้`);
+  };
+
+  const handleExportPinnedPdf = async () => {
+    if (!drawingDoc.current || !currentProject.items.length || !passQaGate()) return;
+    setIsExporting(true);
+    try {
+      const { blob, pageCount, pinCount } = await buildPinnedPdfBlob(currentProject.items, drawingPageUrl);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${(currentProject.projectName || 'drawing').replace(/[\\/:*?"<>|]+/g, '_')}_pinned.pdf`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setNotification({ message: `ส่งออก Pinned PDF แล้ว (${pageCount} หน้า · ${pinCount} หมุด)`, type: 'success' });
+    } catch (err) {
+      setNotification({ message: 'ส่งออก Pinned PDF ไม่สำเร็จ: ' + (err as Error).message, type: 'error' });
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleUpdatePageGrid = useCallback((page: number, grid: PageGrid) => {
+    setPageGrids(prev => ({ ...prev, [page]: grid }));
+  }, []);
+
+  /** Ultra-light QuantaBOQ-style open: load PDF pages with pdf.js only (zero OCR), ready for manual gridline + click-to-place. */
+  const handleQuickOpenPdf = async (file: File) => {
+    setIsProcessing(true);
+    setNotification(null);
+    try {
+      const { loadPdf } = await pipeline();
+      const rawBuf = await file.arrayBuffer();
+      const bytes = new Uint8Array(rawBuf.slice(0));
+      const doc = await loadPdf(rawBuf);
+      drawingRef.current = await fileDrawing(file);
+      drawingPdfBytes.current = { name: file.name, bytes };
+      saveFileHandle.current = null;
+      swapDoc(drawingDoc, { doc, key: `${file.name}:${Date.now()}` });
+      swapDoc(boqDoc, null);
+      setDocVersion(v => v + 1);
+      setDocId('local');
+      setReadingLog(null);
+      setOcrPages([]);
+      setBoq(null);
+      setBoqVariant('');
+      setCompleteness([]);
+      setSelectedSampleId('');
+      setActiveMembers([]);
+      setReviewLog([]);
+      setPageGrids({});
+      setCadPreviewUrl(null);
+      const emptyProj = compute([], file.name.replace(/\.pdf$/i, ''), activeMaterialSpecs, activeFactorFParams);
+      emptyProj.audit = {
+        fileName: file.name,
+        fileType: 'PDF (เปิดแบบเร็ว · ไม่รัน OCR)',
+        isScanned: false,
+        pageOrLayerCount: doc.numPages,
+        detectedUnit: 'm',
+        entitiesParsed: 0,
+        warnings: [],
+        materialSpecs: activeMaterialSpecs,
+      };
+      setCurrentProject(emptyProj);
+      setActiveTab('review');
+      setNotification({ message: `เปิด ${file.name} แบบเร็ว (${doc.numPages} หน้า) — กด "ลากครอบแถวบับเบิล" เพื่อสร้างผังกริดแกน X/Y`, type: 'success' });
+    } catch (err) {
+      setNotification({ message: 'เปิดไฟล์ PDF ไม่สำเร็จ: ' + (err as Error).message, type: 'error' });
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleCloneFloor = (fromLevel: string, toLevel: string) => {
+    const cloned = cloneFloorMembers(activeMembers, fromLevel, toLevel);
+    if (!cloned.length) {
+      setNotification({ message: `ไม่พบชิ้นส่วนใน ${fromLevel} หรือชื่อชั้นซ้ำกัน`, type: 'info' });
+      return;
+    }
+    const next = [...activeMembers, ...cloned];
+    commitMembers(next, [...reviewLog, stamp(addEntry(cloned, activeMembers.length, `โคลนชั้น ${fromLevel} ไป ${toLevel}`))]);
+    setNotification({ message: `โคลน ${cloned.length} ชิ้นส่วนจาก ${fromLevel} ไป ${toLevel} แล้ว`, type: 'success' });
+  };
+
   // Export BOQ to Excel (ปร.4, ปร.5, BOQ comparison, review log) — built in the browser
   const handleExportExcel = async () => {
-    if (!currentProject || currentProject.items.length === 0) return;
+    if (!currentProject || currentProject.items.length === 0 || !passQaGate()) return;
     setIsExporting(true);
     try {
       const wb = buildBoqWorkbook({
@@ -520,8 +886,13 @@ export default function App() {
   );
   const warnings = currentProject.audit?.warnings || [];
 
+  const activePageUrl = useMemo(
+    () => (drawingDoc.current ? drawingPageUrl : cadPreviewUrl ? (async () => cadPreviewUrl) : undefined),
+    [drawingPageUrl, cadPreviewUrl, docVersion],
+  );
+
   return (
-    <DocSourceContext.Provider value={{ pageUrl: drawingDoc.current ? drawingPageUrl : undefined }}>
+    <DocSourceContext.Provider value={{ pageUrl: activePageUrl }}>
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-800">
       <Header
         activeTab={activeTab}
@@ -534,6 +905,10 @@ export default function App() {
         onOpenMaterialSpecs={() => setIsMaterialModalOpen(true)}
         onOpenFactorF={() => setIsFactorFModalOpen(true)}
         onPrintReport={() => setIsReportModalOpen(true)}
+        onSaveProject={handleSaveProject}
+        onExportPinnedPdf={handleExportPinnedPdf}
+        hasPdfDoc={!!drawingDoc.current}
+        pricingMode={privatePricing.mode}
       />
 
       {notification && (
@@ -552,7 +927,9 @@ export default function App() {
         </div>
       )}
 
-      <main className="flex-1 max-w-[1400px] mx-auto px-4 sm:px-6 py-5 w-full space-y-5">
+      <main className={activeTab === 'review' && (hasProject || !!drawingDoc.current || !!cadPreviewUrl)
+        ? 'flex-1 min-h-0 w-full flex flex-col'
+        : 'flex-1 max-w-[1600px] mx-auto px-4 sm:px-6 py-5 w-full space-y-5'}>
         {activeTab === 'import' && (
           <>
             <UploadSection
@@ -566,6 +943,10 @@ export default function App() {
               datasets={datasets}
               onLoadDataset={handleLoadDataset}
               loadingDatasetId={loadingDatasetId}
+              onImportProject={handleImportProject}
+              onQuickOpenPdf={handleQuickOpenPdf}
+              backup={backupInfo}
+              onRestoreBackup={handleRestoreBackup}
             />
 
             {hasProject && (
@@ -624,6 +1005,8 @@ export default function App() {
               categorySummaries={currentProject.categorySummaries}
               onOpenMaterialSpecs={() => setIsMaterialModalOpen(true)}
               onOpenFactorF={() => setIsFactorFModalOpen(true)}
+              privatePricing={privatePricing}
+              projectResult={currentProject}
             />
             <QuantityTable
               items={currentProject.items}
@@ -636,7 +1019,7 @@ export default function App() {
           </>
         ) : empty)}
 
-        {activeTab === 'review' && (hasProject ? (
+        {activeTab === 'review' && ((hasProject || !!drawingDoc.current || !!cadPreviewUrl) ? (
           <ReviewWorkspace
             items={currentProject.items}
             members={activeMembers}
@@ -664,6 +1047,11 @@ export default function App() {
               commitMembers(next, reviewLog);
               setNotification({ message: `ลบ ${target.tag} ออกจากโครงการแล้ว`, type: 'info' });
             }}
+            onCloneFloor={handleCloneFloor}
+            readings={readingLog?.readings}
+            totalPages={drawingDoc.current?.doc.numPages || (cadPreviewUrl ? 1 : 0)}
+            pageGrids={pageGrids}
+            onUpdatePageGrid={handleUpdatePageGrid}
             ocrPages={ocrPages}
             reviewLog={reviewLog}
             onUndo={handleUndo}
@@ -726,6 +1114,13 @@ export default function App() {
         currentParams={activeFactorFParams}
         onSave={handleSaveFactorF}
         directCost={currentProject.totalProjectCostThb || 0}
+        privatePricing={privatePricing}
+        onSavePrivatePricing={(cfg) => {
+          setPrivatePricing(cfg);
+          if (cfg.mode === 'private') {
+            setNotification({ message: `ใช้โหมดราคาเอกชน (OH ${cfg.overheadPct}% · กำไร ${cfg.profitPct}% · VAT ${cfg.vatPct}%)`, type: 'success' });
+          }
+        }}
       />
       <OfficialReportModal
         isOpen={isReportModalOpen}

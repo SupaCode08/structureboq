@@ -313,7 +313,14 @@ export function mergeSheetReadings(
 
   // what reconciling the current member's sources found; recorded on the member it pushes
   let recon: Reconciled[] = [];
-  const pushMember = (m: ExtractedMember) => members.push(recon.length && m.provenance ? { ...m, provenance: recordReconciled(m.provenance, recon) } : m);
+  // fields of the current member's detail measured at scale: a 'drawing' source for them becomes 'measured'
+  let measured: string[] = [];
+  const MEASURED_FS: Record<string, string> = { width: 'width', depth: 'depth', thickness: 'length' };
+  const pushMember = (m: ExtractedMember) => {
+    const fs = m.provenance?.fieldSources;
+    for (const f of measured) if (fs && MEASURED_FS[f] && fs[MEASURED_FS[f]] === 'drawing') fs[MEASURED_FS[f]] = 'measured';
+    members.push(recon.length && m.provenance ? { ...m, provenance: recordReconciled(m.provenance, recon) } : m);
+  };
   /** every detail/schedule source of a member, field by field: the value in use stays provisional where they disagree */
   const reconcileSections = (all: { def: SectionDef; page: number }[], mType: MemberType): Reconciled[] => {
     const pick: [ConflictField, (d: SectionDef) => string | number | null | undefined][] =
@@ -370,6 +377,7 @@ export function mergeSheetReadings(
         }
         // several detail sheets for one tag: each field compared, disagreements kept with their pages (no value chosen)
         recon = sec && sec.all.length > 1 ? reconcileSections(sec.all, mType) : [];
+        measured = sec?.def.measured_fields || [];
 
         const gridLoc = inst.to_grid ? `${inst.from_grid}–${inst.to_grid}` : (inst.from_grid || '-');
         const base: Partial<ExtractedMember> = {

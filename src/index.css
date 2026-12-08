@@ -6,43 +6,53 @@
  *   slate -> neutral ink on paper, blue -> the single action colour, amber -> "needs a look".
  */
 @theme {
-  --font-sans: "IBM Plex Sans Thai", "Space Grotesk", system-ui, sans-serif;
+  --font-sans: "Noto Sans Thai", system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, monospace;
 
-  /* Swiss Engineering Palette (ui-ux-pro-max): Crisp Paper + Architectural Graphite + Safety Orange */
-  --color-slate-50: #F8FAFC;
-  --color-slate-100: #F1F5F9;
-  --color-slate-200: #E2E8F0;
-  --color-slate-300: #CBD5E1;
-  --color-slate-400: #94A3B8;
-  --color-slate-500: #64748B;
-  --color-slate-600: #475569;
-  --color-slate-700: #334155;
-  --color-slate-800: #1E293B;
-  --color-slate-900: #0F172A;
-  --color-slate-950: #020617;
+  /* BuildLedger "Drafting Ledger" Palette: Paper + Hairline Rule + Blueprint Blue + Deep Ink */
+  --color-slate-50: #F5F7FA;
+  --color-slate-100: #EDF1F6;
+  --color-slate-200: #DCE2EA;
+  --color-slate-300: #C3CEDC;
+  --color-slate-400: #7C8B9F;
+  --color-slate-500: #5A6A80;
+  --color-slate-600: #42526B;
+  --color-slate-700: #2C3B55;
+  --color-slate-800: #1E2D47;
+  --color-slate-900: #16233B;
+  --color-slate-950: #0E1626;
 
-  --color-accent: #EA580C;
-  --color-accent-hover: #C2410C;
+  --color-accent: #1E40AF;
+  --color-accent-hover: #1E3A8A;
 
-  --color-blue-50: #FFF7ED;
-  --color-blue-100: #FFEDD5;
-  --color-blue-200: #FED7AA;
-  --color-blue-300: #FDBA74;
-  --color-blue-400: #FB923C;
-  --color-blue-500: #EA580C;
-  --color-blue-600: #0F172A;
-  --color-blue-700: #1E293B;
-  --color-blue-800: #0F172A;
-  --color-blue-900: #0F172A;
-  --color-blue-950: #020617;
+  --color-blue-50: #EBF0FC;
+  --color-blue-100: #DBEAFE;
+  --color-blue-200: #BFDBFE;
+  --color-blue-300: #93C5FD;
+  --color-blue-400: #60A5FA;
+  --color-blue-500: #2563EB;
+  --color-blue-600: #1E40AF;
+  --color-blue-700: #1E3A8A;
+  --color-blue-800: #172E6E;
+  --color-blue-900: #16233B;
+  --color-blue-950: #0E1626;
 
-  --color-indigo-50: #F1F5F9;
-  --color-indigo-100: #E2E8F0;
-  --color-indigo-200: #CBD5E1;
-  --color-indigo-500: #EA580C;
-  --color-indigo-600: #0F172A;
-  --color-indigo-700: #1E293B;
+  --color-emerald-50: #E6F4EE;
+  --color-emerald-600: #0E7A55;
+  --color-emerald-700: #0B6345;
+
+  --color-amber-50: #FEF5E6;
+  --color-amber-700: #9A5A00;
+
+  --color-rose-50: #FDECEC;
+  --color-rose-700: #B91C1C;
+
+  --color-indigo-50: #EBF0FC;
+  --color-indigo-100: #DBEAFE;
+  --color-indigo-200: #BFDBFE;
+  --color-indigo-500: #2563EB;
+  --color-indigo-600: #1E40AF;
+  --color-indigo-700: #1E3A8A;
 }
 
 @layer base {

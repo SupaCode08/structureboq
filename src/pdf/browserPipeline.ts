@@ -15,13 +15,14 @@ import { toPageText, pageTextToOcr, readTextLayers, type ProcessLog } from './pd
 import { parseBoqPages, boqTotalsByVariant } from './boqParser';
 import { scheduleMembersFromPage } from './scheduleParser';
 import { isVectorTextPage, ocrPdfPage, sheetId, parsePageSpec, partitionDrawingPages, type PdfJsPage } from './pdfOcrPipeline';
+import { findBubbleGrid, cropRaster, type Circle } from './gridRoi';
 export { parsePageSpec, partitionDrawingPages };
 import { readSheets } from './sheetReader';
 import { reconcileScheduleRows } from '../engine/sourceConflicts';
 import { ocrBoqPage } from './boqOcr';
 import { prepareScan, estimateSkew, rotateRaster, removeLines, extractLines, findRings, ringsAtLineEnds, orientScan, prepareEmbeddedScan } from './scanPrep';
 import { extractSmallStrokes, pageGeometry, rasterize, type Polyline } from './vectorText';
-import { titleBlockStrokes, titleBlockVerdict, sheetCodeVerdict, rightColumnRules, photoVerdict } from './titleBlock';
+import { titleBlockStrokes, titleBlockVerdict, sheetCodeVerdict, rightColumnRules, photoVerdict, CORNER_OCR_FAILED, memoizable } from './titleBlock';
 import { vectorTextLines, mergeVectorOcr, filterTitleBlockBoilerplate } from './labelOcr';
 import { imageBoxesOnPage, imageGray } from './imageBoxes';
 import type { OcrWord, PageOcr, PageText } from './types';
@@ -294,6 +295,7 @@ export interface SheetClassification {
   reason?: string;
 }
 
+
 /** Quickly classify sheet from the bottom-right title block in ~50ms. */
 export async function fastClassifySheet(page: any, getWorker: any, pageNo: number, pageCount: number, pageText?: PageText, lane = 0): Promise<SheetClassification> {
   // Page 1 of a multi-sheet drawing set is always the cover sheet (แบบปก / สารบัญ)
@@ -326,6 +328,7 @@ export async function fastClassifySheet(page: any, getWorker: any, pageNo: numbe
     }
   }
 
+  let cornerOcrFailed = false;
   // Real text page: return structural right away because its rendered corner would only be OCR noise of text the layer already gave.
   if (pageText && pageText.items.map(i => i.str).join('').trim().length >= 40) {
     return { isStructural: true, skip: false };
@@ -360,6 +363,7 @@ export async function fastClassifySheet(page: any, getWorker: any, pageNo: numbe
         }));
         const gpu = await checkWebGpuAvailability();
         const res = jobs.length ? await readBand(gpu ? 0 : (lane % 2), r, 'flat', undefined, true, undefined, jobs).catch(() => null) : null;
+        cornerOcrFailed = jobs.length > 0 && !res;
         const texts = res?.lines?.map(l => l.text) || [];
         const v = titleBlockVerdict(texts);
         if (v.skip) return { sheetId: v.id, isStructural: false, skip: true, reason: `ข้ามแผ่นไม่ใช่โครงสร้าง (${v.id})` };
@@ -375,7 +379,7 @@ export async function fastClassifySheet(page: any, getWorker: any, pageNo: numbe
         const cover = Math.abs(imV.m[0] * imV.m[3] - imV.m[1] * imV.m[2]) / (vp1.width * vp1.height);
         if (photoVerdict(imV.px, cover)) return { isStructural: false, skip: true, reason: 'ข้ามหน้าภาพถ่าย/ภาพ render (ไม่พบรหัสแผ่น)' };
       }
-      return { isStructural: true, skip: false };
+      return cornerOcrFailed ? { isStructural: true, skip: false, reason: CORNER_OCR_FAILED } : { isStructural: true, skip: false };
     }
   } catch (err: any) {
     if (err?.name === 'AbortError' || err?.message?.includes?.('aborted') || err?.message?.includes?.('destroyed')) throw err;
@@ -530,7 +534,7 @@ export async function classifyPages(
           err.name = 'AbortError';
           throw err;
         }
-        if (key) {
+        if (key && memoizable(cls)) {
           if (sortMemo.size > 500) {
             const first = sortMemo.keys().next().value;
             if (first) sortMemo.delete(first);
@@ -999,7 +1003,7 @@ export interface BrowserExtraction {
 export async function extractInBrowser(
   doc: PdfDoc,
   fileName: string,
-  opts: { pages?: string; footingVariant?: string; cachedOcr?: PageOcr[]; cachedBoqOcr?: PageText[]; abortSignal?: AbortSignal; /** SHA-256 of the file: enables the page OCR cache */ fileSha?: string | null },
+  opts: { pages?: string; footingVariant?: string; cachedOcr?: PageOcr[]; cachedBoqOcr?: PageText[]; abortSignal?: AbortSignal; /** SHA-256 of the file: enables the page OCR cache */ fileSha?: string | null; /** pages the user chose to OCR only inside the found grid (all other pages: full page) */ roiPages?: number[] },
   onProgress: (msg: string, frac: number) => void,
 ): Promise<BrowserExtraction> {
   const checkAbort = () => {
@@ -1062,7 +1066,11 @@ export async function extractInBrowser(
     const { ocrCandidates: candidates } = partitionDrawingPages(doc.numPages, textPages, strokeLettered, boqPages, requested);
     // pages of these exact bytes already read by this exact reading code come from the cache, not OCR again
     const hits = new Map<number, CachedOcr>();
-    for (const p of candidates) { const h = await cachedRead(store(), pageCacheKey(opts.fileSha, p, OCR_ID)); if (h) hits.set(p, h); }
+    for (const p of candidates) {
+      if (opts.roiPages?.includes(p)) continue;
+      const h = await cachedRead(store(), pageCacheKey(opts.fileSha, p, OCR_ID));
+      if (h) hits.set(p, h);
+    }
     if (candidates.length) {
       const needOcr = candidates.some(p => !hits.has(p));
       onProgress(needOcr ? 'เตรียม OCR ในเบราว์เซอร์ (โหลดข้อมูลภาษาครั้งแรก)…' : 'ใช้ผล OCR เดิมของไฟล์นี้', 0.18);
@@ -1169,12 +1177,14 @@ export async function extractInBrowser(
               });
             },
             onTime: (step: string, ms: number) => { steps[step] = (steps[step] || 0) + ms; },
+            roi: opts.roiPages?.includes(p) ? 'auto' : 'off',
           };
           r = await ocrPdfPage(page as any, p, env as any);
           log.push({ page: p, step: 'ocr' });
-          how = `OCR ${r.kind}`;
+          const roiReason = (r as { roi?: { reason?: string } }).roi?.reason;
+          how = `OCR ${r.kind}${roiReason ? ` (${roiReason})` : ''}`;
           // stored as OCR gave it, before the text-layer words are added below
-          await cacheWrite(store(), pageCacheKey(opts.fileSha, p, OCR_ID), r);
+          if (!opts.roiPages?.includes(p)) await cacheWrite(store(), pageCacheKey(opts.fileSha, p, OCR_ID), r);
         }
         heap();
         const note = rec(how, paddleDetail.length ? ` || paddle ${paddleDetail.join(' ; ')}` : '');
@@ -1274,4 +1284,107 @@ export async function extractInBrowser(
     // awaited so a new run cannot pick up a worker that is being terminated
     await terminateAllWorkers();
   }
+}
+
+/**
+ * Phase 3 & 4: detect bubble grid on one page without full-page OCR, and read bubble labels
+ * with Tesseract eng (PSM 7, whitelist A-Z0-9, <=3 chars).
+ */
+export async function detectPageGridInBrowser(
+  doc: PdfDoc,
+  pageNo: number,
+): Promise<{ x: number[]; y: number[]; labels: { x: string[]; y: string[] } } | { reason: string }> {
+  const page = await doc.getPage(pageNo);
+  const vp = page.getViewport({ scale: 1 });
+  const ops = await page.getOperatorList();
+  const strokes = extractSmallStrokes(ops.fnArray, ops.argsArray, pdfjs.OPS as any, vp.transform, 15);
+  let grid: { x: number[]; y: number[]; bubbles: Circle[] } | null = null;
+  let scanRaster: { data: Uint8Array; width: number; height: number } | null = null;
+  let reason = '';
+
+  if (strokes.small.length >= 200) {
+    const geom = pageGeometry(strokes, vp.width, vp.height);
+    ({ grid, reason } = findBubbleGrid(geom.circles, geom.hsegs, geom.vsegs));
+  } else {
+    const scale = 150 / 72;
+    const svp = page.getViewport({ scale });
+    const c = document.createElement('canvas');
+    c.width = Math.ceil(svp.width);
+    c.height = Math.ceil(svp.height);
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, c.width, c.height);
+    await page.render({ canvasContext: ctx, viewport: svp }).promise;
+    const rgba = ctx.getImageData(0, 0, c.width, c.height).data;
+    const gray = new Uint8Array(c.width * c.height);
+    for (let i = 0; i < gray.length; i++) gray[i] = Math.round(0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2]);
+    const { prepareScan, findRings, extractLines, removeLines } = await import('./scanPrep');
+    const prep = prepareScan(gray, c.width, c.height, 1);
+    const runMin = Math.round(c.width * 0.04);
+    const lines = extractLines(prep, runMin);
+    const noLines = removeLines(prep, runMin);
+    const rings = findRings(noLines, Math.max(8, Math.round(c.width * 0.008)), Math.round(c.width * 0.06));
+    ({ grid, reason } = findBubbleGrid(rings, lines.h, lines.v));
+    scanRaster = prep;
+  }
+
+  if (!grid) return { reason };
+
+  const xLabels = grid.x.map(() => '');
+  const yLabels = grid.y.map(() => '');
+  if (grid.bubbles.length) {
+    const T = await import('tesseract.js');
+    const w = await T.createWorker('eng', 1, tessFiles());
+    try {
+      await w.setParameters({
+        tessedit_pageseg_mode: '7' as any,
+        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
+      });
+      const readBubble = async (b: Circle): Promise<string> => {
+        const [cx, cy, d] = b;
+        const half = d * 0.38;
+        const box = { x0: Math.max(0, cx - half), y0: Math.max(0, cy - half), x1: Math.min(1, cx + half), y1: Math.min(1, cy + half) };
+        let cr: { data: Uint8Array; width: number; height: number };
+        if (scanRaster) {
+          cr = cropRaster(scanRaster, box);
+        } else {
+          const pad = 2;
+          const x0p = box.x0 * vp.width - pad, y0p = box.y0 * vp.height - pad;
+          const x1p = box.x1 * vp.width + pad, y1p = box.y1 * vp.height + pad;
+          const inside = strokes.small.filter(p => p.some(([px, py]) => px >= x0p && px <= x1p && py >= y0p && py <= y1p));
+          const shifted = inside.map(p => p.map(([px, py]) => [px - x0p, py - y0p] as [number, number]));
+          cr = rasterize(shifted, Math.max(1, x1p - x0p), Math.max(1, y1p - y0p), 300 / 72, 2, false);
+        }
+        const c = document.createElement('canvas');
+        c.width = cr.width;
+        c.height = cr.height;
+        const ctx = c.getContext('2d')!;
+        const imgData = ctx.createImageData(cr.width, cr.height);
+        for (let i = 0; i < cr.data.length; i++) {
+          const v = cr.data[i];
+          imgData.data[i * 4] = v;
+          imgData.data[i * 4 + 1] = v;
+          imgData.data[i * 4 + 2] = v;
+          imgData.data[i * 4 + 3] = 255;
+        }
+        ctx.putImageData(imgData, 0, 0);
+        const res = await w.recognize(c);
+        const txt = (res.data.text || '').trim().replace(/[^A-Z0-9]/gi, '').toUpperCase();
+        return txt.length >= 1 && txt.length <= 3 ? txt : '';
+      };
+
+      for (let i = 0; i < grid.x.length; i++) {
+        const b = grid.bubbles.find(bb => Math.abs(bb[0] - grid!.x[i]) <= bb[2] * 0.35);
+        if (b) xLabels[i] = await readBubble(b);
+      }
+      for (let i = 0; i < grid.y.length; i++) {
+        const b = grid.bubbles.find(bb => Math.abs(bb[1] - grid!.y[i]) <= bb[2] * 0.35);
+        if (b) yLabels[i] = await readBubble(b);
+      }
+    } finally {
+      await w.terminate();
+    }
+  }
+
+  return { x: grid.x, y: grid.y, labels: { x: xLabels, y: yLabels } };
 }

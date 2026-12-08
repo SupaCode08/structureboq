@@ -4,6 +4,7 @@
  * to who changed it and from what — and any edit or decision can be undone.
  */
 import type { ConflictResolution, DuplicateDecision, ExtractedMember, RebarSet } from './qsEngine';
+import { sha256Hex } from './qsEngine.ts';
 
 export const TRACKED_FIELDS: { key: keyof ExtractedMember; label: string }[] = [
   { key: 'width', label: 'กว้าง' },
@@ -50,7 +51,14 @@ export const TYPE_FIELDS: Record<string, string[]> = {
 };
 /** Identifies one reading of a drawing: a saved review is restored only onto the identical reading,
  *  so a new revision under the same file name never gets the old values or decisions. */
-export const readingSignature = (members: ExtractedMember[]) => JSON.stringify(members);
+export const readingSignature = (members: ExtractedMember[]) => sha256Hex(JSON.stringify(members));
+/** A review saved for this drawing: made on this same reading ('same', restore it), on another reading ('stale': keep it apart, never drop it) or none. */
+export function savedReviewState(saved: { base?: string } | null | undefined, members: ExtractedMember[]): 'same' | 'stale' | 'none' {
+  if (!saved) return 'none';
+  const json = JSON.stringify(members);
+  // reviews saved before the signature was a hash carry the whole reading as their base
+  return saved.base === sha256Hex(json) || saved.base === json ? 'same' : 'stale';
+}
 
 export const fieldLabel = (memberType: string, key: string) =>
   TYPE_LABEL[memberType]?.[key] || TRACKED_FIELDS.find(f => f.key === key)?.label || key;
@@ -149,6 +157,12 @@ export const canUndo = (e: ReviewLogEntry, memberCount: number, log: ReviewLogEn
   if (later.some(o => o.indices.some(i => e.indices.includes(i)))) return false;
   if (e.kind === 'add') return e.indices[e.indices.length - 1] === memberCount - 1 && !later.some(o => o.kind === 'add');
   return true;
+};
+
+/** Ctrl+Z: the newest action still in force, if it can be undone (never skips back to an older one). */
+export const latestUndoable = (log: ReviewLogEntry[], memberCount: number): ReviewLogEntry | undefined => {
+  const newest = log.filter(e => !e.undoneAt).sort((a, b) => b.at.localeCompare(a.at))[0];
+  return newest && canUndo(newest, memberCount, log) ? newest : undefined;
 };
 
 export const fmtValue = (v: unknown) => (v === undefined || v === null || v === '' || v === 0 ? '—' : String(v));

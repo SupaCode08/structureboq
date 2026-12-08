@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { logEntryFor, undoEntry, canUndo, addEntry, readingSignature } from './reviewLog.ts';
+import { logEntryFor, undoEntry, canUndo, addEntry, readingSignature, savedReviewState, latestUndoable } from './reviewLog.ts';
 
 const m = (tag: string, extra: any = {}) => ({ tag, memberType: 'FOOTING', gridLocation: 'A/1', count: 1, width: 0.9, depth: 0.9, length: 0, ...extra }) as any;
 
@@ -43,4 +43,27 @@ test('Round 20: re-approving a lapsed approval is logged as a decision', () => {
   const b = [{ ...a[0], review: { status: 'approved', at: 't2', fingerprint: 'bbb' } }];
   assert.equal(logEntryFor(a, b, [0])!.decision, 'approved');
   assert.equal(logEntryFor(a, [{ ...a[0], review: { ...a[0].review, note: 'x' } }], [0]), null); // same inputs: no new decision
+});
+
+test('Ctrl+Z picks only the newest action still in force, never an older one', () => {
+  const v0 = [m('F1'), m('C1')];
+  const v1 = v0.map((x, i) => (i === 0 ? { ...x, length: 0.2 } : x));
+  const e1 = logEntryFor(v0, v1, [0], new Date('2026-10-19T10:00:00Z'))!;
+  const add = addEntry([m('F9')], 2, 'เพิ่ม', new Date('2026-10-19T10:05:00Z'));
+  assert.equal(latestUndoable([], 2), undefined);
+  assert.equal(latestUndoable([e1, add], 3)?.id, add.id);
+  // newest add is no longer the last member (count mismatch): nothing, not the older edit
+  assert.equal(latestUndoable([e1, add], 4), undefined);
+  // once the add is undone, the edit becomes the newest
+  assert.equal(latestUndoable([e1, { ...add, undoneAt: 'x' }], 2)?.id, e1.id);
+});
+
+test('a saved review is restored only on the same reading; one of another reading is stale, never silently same', () => {
+  const m = (tag: string, width = 0.2) => ({ tag, memberType: 'BEAM', count: 1, unit: 'm', level: '1', gridLocation: 'A/1-A/2', width, depth: 0.4, length: 3 }) as any;
+  const reading = [m('B1')];
+  assert.equal(savedReviewState(null, reading), 'none');
+  assert.equal(savedReviewState({ base: readingSignature(reading) }, reading), 'same');
+  assert.equal(savedReviewState({ base: JSON.stringify(reading) }, reading), 'same', 'reviews saved before the hash still restore');
+  assert.equal(savedReviewState({ base: readingSignature([m('B1', 0.25)]) }, reading), 'stale');
+  assert.equal(readingSignature(reading).length, 64, 'a hash, not the whole reading again');
 });

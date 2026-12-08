@@ -20,6 +20,11 @@ interface UploadSectionProps {
   datasets: DatasetInfo[];
   onLoadDataset: (id: string) => void;
   loadingDatasetId: string | null;
+  onImportProject?: (file: File) => void;
+  onQuickOpenPdf?: (file: File) => void;
+  /** the project kept in this browser by autosave, if any */
+  backup?: { slot: string; savedAt: string; projectName: string; memberCount: number }[];
+  onRestoreBackup?: (slot: string) => void;
 }
 
 /** "บ้านสำเร็จรูป 1 (ระบบประสานพิกัด) — กรมโยธาธิการและผังเมือง" -> title + source */
@@ -29,7 +34,7 @@ const splitName = (n: string) => {
 };
 
 export const UploadSection: React.FC<UploadSectionProps> = ({
-  onFileUpload, onSelectSample, selectedSampleId, isProcessing, audit, progress, onCancelRead, datasets, onLoadDataset, loadingDatasetId,
+  onFileUpload, onSelectSample, selectedSampleId, isProcessing, audit, progress, onCancelRead, datasets, onLoadDataset, loadingDatasetId, onImportProject, onQuickOpenPdf, backup, onRestoreBackup,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
@@ -41,10 +46,11 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
   const take = async (file?: File) => {
     if (!file || busy) return;
     const ext = file.name.split('.').pop()?.toLowerCase();
-    if (ext !== 'pdf' && ext !== 'dxf') { setError('รองรับเฉพาะไฟล์ .pdf และ .dxf'); return; }
+    if (ext === 'json' && onImportProject) { setError(''); if (fileInputRef.current) fileInputRef.current.value = ''; setPending(null); onImportProject(file); return; }
+    if (ext !== 'pdf' && ext !== 'dxf' && ext !== 'dwg') { setError('รองรับเฉพาะไฟล์ .pdf, .dwg, .dxf และ .structboq.json'); return; }
     setError('');
     if (fileInputRef.current) fileInputRef.current.value = '';
-    if (ext === 'dxf') { setPending(null); onFileUpload(file); return; }
+    if (ext === 'dxf' || ext === 'dwg') { setPending(null); onFileUpload(file); return; }
     setPending({ file, key: fileKey(file, await fileIdentity(file)) });
   };
 
@@ -62,6 +68,7 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
             busy={busy}
             onProcess={sel => { onFileUpload(pending.file, toPageSpec(sel), sel); setPending(null); }}
             onReadAll={() => { onFileUpload(pending.file); setPending(null); }}
+            onQuickOpen={onQuickOpenPdf ? () => { onQuickOpenPdf(pending.file); setPending(null); } : undefined}
             onCancel={() => setPending(null)}
           />
         ) : (
@@ -74,12 +81,18 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
             className={`rounded-lg border-2 border-dashed p-8 text-center cursor-pointer transition-colors ${dragActive ? 'border-blue-500 bg-blue-50' : 'border-slate-300 hover:border-blue-400 bg-slate-50'}`}
           >
             {busy ? <Loader2 className="w-7 h-7 mx-auto text-blue-600 animate-spin" /> : <UploadCloud className="w-7 h-7 mx-auto text-blue-600" />}
-            <p className="mt-2 font-medium text-slate-800">{busy ? 'กำลังอ่านแบบ…' : 'ลากไฟล์ PDF หรือ DXF มาวาง หรือคลิกเพื่อเลือก'}</p>
-            <p className="text-sm text-slate-500">PDF: เลือกหน้าที่จะอ่านจากภาพตัวอย่างก่อน · อ่านในเบราว์เซอร์นี้ ไฟล์ไม่ถูกส่งออกไปที่ใด</p>
+            <p className="mt-2 font-medium text-slate-800">{busy ? 'กำลังอ่านแบบ…' : 'ลากไฟล์ PDF, DWG, DXF หรือ .structboq.json มาวาง หรือคลิกเพื่อเลือก'}</p>
+            <p className="text-sm text-slate-500">PDF: เลือกหน้าที่จะอ่านจากภาพตัวอย่างก่อน · DWG/DXF: แปลงในเบราว์เซอร์ ไฟล์ไม่ถูกส่งออกไปที่ใด</p>
           </div>
         )}
-        <input ref={fileInputRef} type="file" accept=".pdf,.dxf" className="hidden" onChange={e => void take(e.target.files?.[0])} />
+        <input ref={fileInputRef} type="file" accept=".pdf,.dwg,.dxf,.json" className="hidden" onChange={e => void take(e.target.files?.[0])} />
         {error && <p className="mt-2 text-sm text-rose-700">{error}</p>}
+        {onRestoreBackup && !busy && backup?.map(b => (
+          <div key={b.slot} className="mt-2 flex flex-wrap items-center gap-2 text-sm text-slate-600">
+            <span>สำเนาสำรองในเบราว์เซอร์{b.slot === 'previous' ? ' (ก่อนหน้า)' : ''}: <b className="text-slate-800">{b.projectName}</b> · {b.memberCount} ชิ้นส่วน · {new Date(b.savedAt).toLocaleString('th-TH')}</span>
+            <button type="button" onClick={() => onRestoreBackup(b.slot)} className="h-8 px-3 rounded-md border border-slate-300 text-slate-700 hover:bg-slate-50">กู้คืนจากสำเนาสำรอง</button>
+          </div>
+        ))}
 
         {progress && (
           <div className="mt-3 text-sm">

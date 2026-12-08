@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseDxf } from './dxfParser.ts';
+import { parseDwg } from './dwgParser.ts';
 
 test('DXF Parser: resolves beam length from LINE vector geometry on beam layer', () => {
   // DXF with a LINE from (0,0) to (4,0) on S-BEAM, and TEXT "B1 0.20x0.40" placed near it (2, 0.2)
@@ -157,4 +158,10 @@ test('DXF Parser: leaves span missing when no geometry matches text label', () =
   const m = result.members[0];
   assert.equal(m.length, 0);
   assert.equal(m.provenance?.fieldSources.length, 'missing');
+});
+
+test('DWG Parser: rejects empty or non-DWG binary headers cleanly', async () => {
+  await assert.rejects(() => parseDwg(new ArrayBuffer(2), 'empty.dwg'), /ว่างเปล่า/);
+  const bogus = new TextEncoder().encode('NOT_A_DWG_FILE').buffer;
+  await assert.rejects(() => parseDwg(bogus, 'fake.dwg'), /AC10/);
 });

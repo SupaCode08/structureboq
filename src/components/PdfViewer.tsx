@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Maximize2, Minimize2, ZoomIn, ZoomOut, Scan, Crosshair } from 'lucide-react';
+import { calibrateGridPairDistance, detectBubblePositionsFromProfile, shiftPageGrid, type PageGrid } from '../engine/projectTools';
+
+export type GridMode = 'off' | 'view' | 'edit' | 'calibrate' | 'crop';
 
 export type Box = [number, number, number, number]; // x0, y0, x1, y1 as page fractions
 
@@ -23,6 +26,15 @@ interface PdfViewerProps {
   height?: number | string;
   /** extra controls shown at the left of the toolbar */
   toolbarLeft?: React.ReactNode;
+  /** when set, clicking (without dragging) on the sheet reports normalized (x, y) in [0..1] */
+  onPickPoint?: (pt: { x: number; y: number }) => void;
+  /** per-page interactive gridline overlay */
+  grid?: PageGrid;
+  gridMode?: GridMode;
+  onGridChange?: (next: PageGrid) => void;
+  onGridCalibrated?: (next: PageGrid) => void;
+  /** Called when user drags a marquee over a row/column of grid bubbles in 'crop' mode */
+  onBubbleCrop?: (axis: 'x' | 'y', positions: number[]) => void;
 }
 
 interface View { s: number; tx: number; ty: number }
@@ -47,15 +59,26 @@ export const PdfViewer: React.FC<PdfViewerProps> = props => {
 };
 
 const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () => void }> = ({
-  page, pageUrl, overlays = [], focusBox, height = 520, toolbarLeft, full, onToggleFull,
+  page, pageUrl, overlays = [], focusBox, height = 520, toolbarLeft, onPickPoint, grid, gridMode = 'view', onGridChange, onGridCalibrated, onBubbleCrop, full, onToggleFull,
 }) => {
   const wrap = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [img, setImg] = useState<{ url: string; ar: number; dpi: number } | null>(null);
   const [failed, setFailed] = useState(false);
   const [view, setView] = useState<View>({ s: 1, tx: 0, ty: 0 });
   const drag = useRef<{ x: number; y: number; tx: number; ty: number; moved: boolean } | null>(null);
+  const gridDrag = useRef<
+    | { kind: 'line'; axis: 'x' | 'y'; idx: number }
+    | { kind: 'origin'; startX: number; startY: number; snapshot: PageGrid }
+    | null
+  >(null);
+  const [cropBox, setCropBox] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const [calPick, setCalPick] = useState<{ axis: 'x' | 'y'; idxA: number; idxB?: number } | null>(null);
+  const [calDist, setCalDist] = useState('');
   const target = focusBox || overlays.find(o => o.kind === 'focus')?.box;
+
+  useEffect(() => { setCalPick(null); setCalDist(''); setCropBox(null); }, [page, gridMode]);
 
   useLayoutEffect(() => {
     const el = wrap.current;
@@ -134,9 +157,10 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
   const pw = size.w * view.s, ph = img ? size.w * img.ar * view.s : 0;
   const btn = 'h-8 min-w-8 px-2 inline-flex items-center justify-center gap-1 rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 text-xs font-medium';
 
+  const fillHeight = full || height === '100%';
   return (
-    <div className="flex flex-col min-h-0" style={{ height: full ? '100%' : undefined }}>
-      <div className="flex items-center gap-1.5 flex-wrap px-2 py-1.5 border-b border-slate-200 bg-slate-50">
+    <div className={`flex flex-col min-h-0 ${fillHeight ? 'h-full flex-1' : ''}`}>
+      <div className="shrink-0 flex items-center gap-1.5 flex-wrap px-2 py-1.5 border-b border-slate-200 bg-slate-50">
         {toolbarLeft}
         <span className="ml-auto text-xs text-slate-500 tabular-nums">หน้า {page} · {Math.round(view.s * 100)}%</span>
         <button className={btn} onClick={() => zoomAt(1 / 1.4)} title="ย่อ"><ZoomOut className="w-4 h-4" /></button>
@@ -149,27 +173,325 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
       </div>
       <div
         ref={wrap}
-        className={`relative overflow-hidden bg-slate-200 select-none touch-none cursor-grab active:cursor-grabbing ${full ? "flex-1" : ""}`}
-        style={{ height: full ? undefined : height }}
+        className={`relative overflow-hidden bg-slate-200 select-none touch-none ${onPickPoint || gridMode === 'crop' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'} ${fillHeight ? 'flex-1 min-h-0' : ''}`}
+        style={{ height: fillHeight ? undefined : height }}
         onPointerDown={e => {
           (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+          if (gridMode === 'crop' && onBubbleCrop && wrap.current && pw > 0 && ph > 0) {
+            const rect = wrap.current.getBoundingClientRect();
+            const nx = Math.max(0, Math.min(1, (e.clientX - rect.left - view.tx) / pw));
+            const ny = Math.max(0, Math.min(1, (e.clientY - rect.top - view.ty) / ph));
+            setCropBox({ x0: nx, y0: ny, x1: nx, y1: ny });
+            return;
+          }
           drag.current = { x: e.clientX, y: e.clientY, tx: view.tx, ty: view.ty, moved: false };
         }}
         onPointerMove={e => {
+          if (cropBox && wrap.current && pw > 0 && ph > 0) {
+            const rect = wrap.current.getBoundingClientRect();
+            const nx = Math.max(0, Math.min(1, (e.clientX - rect.left - view.tx) / pw));
+            const ny = Math.max(0, Math.min(1, (e.clientY - rect.top - view.ty) / ph));
+            setCropBox(b => (b ? { ...b, x1: nx, y1: ny } : null));
+            return;
+          }
+          const gd = gridDrag.current;
+          if (gd && grid && onGridChange && wrap.current && pw > 0 && ph > 0) {
+            const rect = wrap.current.getBoundingClientRect();
+            const nx = Math.max(0.02, Math.min(0.98, (e.clientX - rect.left - view.tx) / pw));
+            const ny = Math.max(0.02, Math.min(0.98, (e.clientY - rect.top - view.ty) / ph));
+            if (gd.kind === 'line') {
+              const nextAxis = grid[gd.axis].map((l, i) => (i === gd.idx ? { ...l, pos: Number((gd.axis === 'x' ? nx : ny).toFixed(4)) } : l));
+              onGridChange(gd.axis === 'x' ? { ...grid, x: nextAxis } : { ...grid, y: nextAxis });
+            } else {
+              const dx = (e.clientX - gd.startX) / pw;
+              const dy = (e.clientY - gd.startY) / ph;
+              onGridChange(shiftPageGrid(gd.snapshot, dx, dy));
+            }
+            return;
+          }
           const d = drag.current;
           if (!d) return;
           if (Math.abs(e.clientX - d.x) + Math.abs(e.clientY - d.y) > 3) { d.moved = true; userMoved.current = true; }
           setView(v => ({ ...v, tx: d.tx + e.clientX - d.x, ty: d.ty + e.clientY - d.y }));
         }}
-        onPointerUp={() => { drag.current = null; }}
+        onPointerUp={e => {
+          if (cropBox) {
+            const bx0 = Math.min(cropBox.x0, cropBox.x1);
+            const bx1 = Math.max(cropBox.x0, cropBox.x1);
+            const by0 = Math.min(cropBox.y0, cropBox.y1);
+            const by1 = Math.max(cropBox.y0, cropBox.y1);
+            setCropBox(null);
+            const im = imgRef.current;
+            if (onBubbleCrop && im && im.naturalWidth > 0 && bx1 - bx0 > 0.015 && by1 - by0 > 0.015) {
+              const axis: 'x' | 'y' = (bx1 - bx0) * im.naturalWidth >= (by1 - by0) * im.naturalHeight ? 'x' : 'y';
+              const sx = Math.floor(bx0 * im.naturalWidth);
+              const sy = Math.floor(by0 * im.naturalHeight);
+              const sw = Math.max(4, Math.ceil((bx1 - bx0) * im.naturalWidth));
+              const sh = Math.max(4, Math.ceil((by1 - by0) * im.naturalHeight));
+              const scale = Math.min(1, 700 / Math.max(sw, sh));
+              const cw = Math.max(8, Math.round(sw * scale));
+              const ch = Math.max(8, Math.round(sh * scale));
+              const c = document.createElement('canvas');
+              c.width = cw;
+              c.height = ch;
+              const ctx = c.getContext('2d');
+              if (ctx) {
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillRect(0, 0, cw, ch);
+                ctx.drawImage(im, sx, sy, sw, sh, 0, 0, cw, ch);
+                const data = ctx.getImageData(0, 0, cw, ch).data;
+                const bins = axis === 'x' ? cw : ch;
+                const cross = axis === 'x' ? ch : cw;
+                const profile = new Array<number>(bins).fill(0);
+                for (let y = 0; y < ch; y++) {
+                  for (let x = 0; x < cw; x++) {
+                    const idx = (y * cw + x) * 4;
+                    const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+                    if (lum < 195) profile[axis === 'x' ? x : y] += 1 / cross;
+                  }
+                }
+                const positions = detectBubblePositionsFromProfile(profile, axis === 'x' ? bx0 : by0, axis === 'x' ? bx1 : by1);
+                if (positions.length >= 2) onBubbleCrop(axis, positions);
+              }
+            }
+            return;
+          }
+          if (gridDrag.current) {
+            if (gridDrag.current.kind === 'line' && grid && onGridChange) {
+              const ax = gridDrag.current.axis;
+              const sorted = [...grid[ax]].sort((a, b) => a.pos - b.pos);
+              onGridChange(ax === 'x' ? { ...grid, x: sorted } : { ...grid, y: sorted });
+            }
+            gridDrag.current = null;
+            return;
+          }
+          const d = drag.current;
+          drag.current = null;
+          if (onPickPoint && d && !d.moved && img && wrap.current && pw > 0 && ph > 0) {
+            const rect = wrap.current.getBoundingClientRect();
+            const x = (e.clientX - rect.left - view.tx) / pw;
+            const y = (e.clientY - rect.top - view.ty) / ph;
+            if (x >= 0 && x <= 1 && y >= 0 && y <= 1) onPickPoint({ x, y });
+          }
+        }}
         onDoubleClick={e => {
+          if (onPickPoint) return;
           const r = wrap.current!.getBoundingClientRect();
           zoomAt(2, e.clientX - r.left, e.clientY - r.top);
         }}
       >
         {img && (
           <div className="absolute top-0 left-0 shadow-md bg-white" style={{ width: pw, height: ph, transform: `translate(${view.tx}px, ${view.ty}px)` }}>
-            <img src={img.url} alt={`หน้า ${page}`} draggable={false} className="w-full h-full block" />
+            <img ref={imgRef} src={img.url} alt={`หน้า ${page}`} draggable={false} className="w-full h-full block" />
+            {cropBox && (() => {
+              const bx0 = Math.min(cropBox.x0, cropBox.x1);
+              const bx1 = Math.max(cropBox.x0, cropBox.x1);
+              const by0 = Math.min(cropBox.y0, cropBox.y1);
+              const by1 = Math.max(cropBox.y0, cropBox.y1);
+              const isX = (bx1 - bx0) * pw >= (by1 - by0) * ph;
+              return (
+                <div
+                  className="absolute z-40 pointer-events-none border-2 border-dashed border-cyan-500 bg-cyan-400/15"
+                  style={{ left: `${bx0 * 100}%`, top: `${by0 * 100}%`, width: `${(bx1 - bx0) * 100}%`, height: `${(by1 - by0) * 100}%` }}
+                >
+                  <span className="absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-cyan-600 text-white text-[10px] font-semibold whitespace-nowrap">
+                    {isX ? 'แถวบับเบิลแกน X (เส้นตั้ง)' : 'แถวบับเบิลแกน Y (เส้นนอน)'}
+                  </span>
+                </div>
+              );
+            })()}
+            {grid && gridMode !== 'off' && (() => {
+              const xs = grid.x;
+              const ys = grid.y;
+              const minX = xs.length ? Math.min(...xs.map(l => l.pos)) : 0.2;
+              const minY = ys.length ? Math.min(...ys.map(l => l.pos)) : 0.2;
+              const maxY = ys.length ? Math.max(...ys.map(l => l.pos)) : 0.8;
+              const isEdit = gridMode === 'edit' && !!onGridChange;
+              const isCal = gridMode === 'calibrate' && !!onGridChange;
+              const handleLineClick = (axis: 'x' | 'y', idx: number, e: React.MouseEvent) => {
+                if (!isCal) return;
+                e.stopPropagation();
+                if (!calPick || calPick.axis !== axis || calPick.idxB !== undefined) {
+                  setCalPick({ axis, idxA: idx });
+                  setCalDist('');
+                } else if (calPick.idxA !== idx) {
+                  const arr = grid[axis];
+                  const cur = Math.abs(arr[idx].offsetM - arr[calPick.idxA].offsetM);
+                  setCalPick({ axis, idxA: calPick.idxA, idxB: idx });
+                  setCalDist(cur > 0 ? cur.toFixed(2) : '');
+                }
+              };
+              const applyCal = (e: React.FormEvent) => {
+                e.preventDefault();
+                if (!calPick || calPick.idxB === undefined || !onGridChange) return;
+                const d = Number(calDist);
+                if (!Number.isFinite(d) || d <= 0) return;
+                const next = calibrateGridPairDistance(grid, calPick.axis, calPick.idxA, calPick.idxB, d);
+                onGridChange(next);
+                onGridCalibrated?.(next);
+                setCalPick(null);
+                setCalDist('');
+              };
+              return (
+                <div className="absolute inset-0 pointer-events-none z-20">
+                  {/* Vertical (X) gridlines */}
+                  {xs.map((l, idx) => {
+                    const picked = calPick?.axis === 'x' && (calPick.idxA === idx || calPick.idxB === idx);
+                    return (
+                      <div
+                        key={`gx-${idx}`}
+                        className={`absolute top-0 bottom-0 ${isEdit ? 'pointer-events-auto cursor-ew-resize' : isCal ? 'pointer-events-auto cursor-pointer' : ''}`}
+                        style={{ left: `${l.pos * 100}%`, width: isEdit || isCal ? 14 : 2, transform: 'translateX(-50%)' }}
+                        onPointerDown={e => {
+                          if (!isEdit) return;
+                          e.stopPropagation();
+                          wrap.current?.setPointerCapture?.(e.pointerId);
+                          gridDrag.current = { kind: 'line', axis: 'x', idx };
+                        }}
+                        onClick={e => handleLineClick('x', idx, e)}
+                      >
+                        <div className={`mx-auto h-full border-l-2 border-dashed ${picked ? 'border-cyan-500' : 'border-amber-400/90'}`} style={{ width: 0 }} />
+                        <div
+                          className={`absolute left-1/2 -translate-x-1/2 -translate-y-full px-1.5 py-0.5 rounded text-[11px] font-bold shadow-sm select-none whitespace-nowrap ${picked ? 'bg-cyan-500 text-white ring-2 ring-cyan-200' : 'bg-amber-400 text-slate-900'}`}
+                          style={{ top: `${Math.max(0.05, minY - 0.015) * 100}%` }}
+                          title={isEdit ? 'ลากเพื่อปรับตำแหน่งเส้นกริด (ดับเบิลคลิกเพื่อเปลี่ยนชื่อ)' : isCal ? 'คลิกเลือก 2 เส้นเพื่อกำหนดระยะจริง' : `กริด ${l.label} (${l.offsetM} ม.)`}
+                          onDoubleClick={e => {
+                            if (!isEdit || !onGridChange) return;
+                            e.stopPropagation();
+                            const name = window.prompt('ชื่อเส้นกริดแนวตั้ง:', l.label);
+                            if (name && name.trim()) {
+                              onGridChange({ ...grid, x: grid.x.map((it, i) => (i === idx ? { ...it, label: name.trim() } : it)) });
+                            }
+                          }}
+                        >
+                          {l.label}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {/* Horizontal (Y) gridlines */}
+                  {ys.map((l, idx) => {
+                    const picked = calPick?.axis === 'y' && (calPick.idxA === idx || calPick.idxB === idx);
+                    return (
+                      <div
+                        key={`gy-${idx}`}
+                        className={`absolute left-0 right-0 ${isEdit ? 'pointer-events-auto cursor-ns-resize' : isCal ? 'pointer-events-auto cursor-pointer' : ''}`}
+                        style={{ top: `${l.pos * 100}%`, height: isEdit || isCal ? 14 : 2, transform: 'translateY(-50%)' }}
+                        onPointerDown={e => {
+                          if (!isEdit) return;
+                          e.stopPropagation();
+                          wrap.current?.setPointerCapture?.(e.pointerId);
+                          gridDrag.current = { kind: 'line', axis: 'y', idx };
+                        }}
+                        onClick={e => handleLineClick('y', idx, e)}
+                      >
+                        <div className={`my-auto w-full border-t-2 border-dashed ${picked ? 'border-cyan-500' : 'border-amber-400/90'}`} style={{ height: 0 }} />
+                        <div
+                          className={`absolute top-1/2 -translate-y-1/2 -translate-x-full px-1.5 py-0.5 rounded text-[11px] font-bold shadow-sm select-none whitespace-nowrap ${picked ? 'bg-cyan-500 text-white ring-2 ring-cyan-200' : 'bg-amber-400 text-slate-900'}`}
+                          style={{ left: `${Math.max(0.05, minX - 0.015) * 100}%` }}
+                          title={isEdit ? 'ลากเพื่อปรับตำแหน่งเส้นกริด (ดับเบิลคลิกเพื่อเปลี่ยนชื่อ)' : isCal ? 'คลิกเลือก 2 เส้นเพื่อกำหนดระยะจริง' : `กริด ${l.label} (${l.offsetM} ม.)`}
+                          onDoubleClick={e => {
+                            if (!isEdit || !onGridChange) return;
+                            e.stopPropagation();
+                            const name = window.prompt('ชื่อเส้นกริดแนวนอน:', l.label);
+                            if (name && name.trim()) {
+                              onGridChange({ ...grid, y: grid.y.map((it, i) => (i === idx ? { ...it, label: name.trim() } : it)) });
+                            }
+                          }}
+                        >
+                          {l.label}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {/* Span dimension pills between adjacent X lines */}
+                  {xs.slice(0, -1).map((a, i) => {
+                    const b = xs[i + 1];
+                    const span = Math.abs(b.offsetM - a.offsetM);
+                    return (
+                      <span
+                        key={`sx-${i}`}
+                        className="absolute -translate-x-1/2 px-1 py-0.5 rounded bg-slate-900/75 text-amber-200 text-[10px] font-mono tabular-nums"
+                        style={{ left: `${((a.pos + b.pos) / 2) * 100}%`, top: `${Math.max(0.02, minY - 0.055) * 100}%` }}
+                      >
+                        {span.toFixed(2)}m
+                      </span>
+                    );
+                  })}
+
+                  {/* Span dimension pills between adjacent Y lines */}
+                  {ys.slice(0, -1).map((a, i) => {
+                    const b = ys[i + 1];
+                    const span = Math.abs(b.offsetM - a.offsetM);
+                    return (
+                      <span
+                        key={`sy-${i}`}
+                        className="absolute -translate-y-1/2 -translate-x-full px-1 py-0.5 rounded bg-slate-900/75 text-amber-200 text-[10px] font-mono tabular-nums"
+                        style={{ left: `${Math.max(0.04, minX - 0.045) * 100}%`, top: `${((a.pos + b.pos) / 2) * 100}%` }}
+                      >
+                        {span.toFixed(2)}m
+                      </span>
+                    );
+                  })}
+
+                  {/* Cyan X/Y origin drag handle (bottom-left intersection) */}
+                  {xs.length > 0 && ys.length > 0 && (
+                    <div
+                      className={`absolute ${isEdit ? 'pointer-events-auto cursor-move' : ''}`}
+                      style={{ left: `${minX * 100}%`, top: `${maxY * 100}%` }}
+                      title={isEdit ? 'ลากจุดกำเนิด X/Y เพื่อขยับผังกริดทั้งแผ่นของหน้านี้' : 'จุดกำเนิดผังกริด'}
+                      onPointerDown={e => {
+                        if (!isEdit) return;
+                        e.stopPropagation();
+                        wrap.current?.setPointerCapture?.(e.pointerId);
+                        gridDrag.current = { kind: 'origin', startX: e.clientX, startY: e.clientY, snapshot: grid };
+                      }}
+                    >
+                      <div className="w-3 h-3 -ml-1.5 -mt-1.5 rounded-full bg-cyan-400 border-2 border-white shadow" />
+                      <div className="absolute left-0 top-0 w-10 h-0.5 bg-cyan-400" />
+                      <span className="absolute left-11 -top-2 text-[10px] font-bold text-cyan-500">X</span>
+                      <div className="absolute left-0 -top-10 w-0.5 h-10 bg-cyan-400" />
+                      <span className="absolute -left-2 -top-13 text-[10px] font-bold text-cyan-500">Y</span>
+                    </div>
+                  )}
+
+                  {/* Inline 2-line calibration popover */}
+                  {isCal && calPick && calPick.idxB !== undefined && (() => {
+                    const arr = grid[calPick.axis];
+                    const a = arr[calPick.idxA], b = arr[calPick.idxB];
+                    if (!a || !b) return null;
+                    const leftPct = calPick.axis === 'x' ? ((a.pos + b.pos) / 2) * 100 : Math.min(80, (minX + 0.08) * 100);
+                    const topPct = calPick.axis === 'y' ? ((a.pos + b.pos) / 2) * 100 : Math.min(80, (minY + 0.08) * 100);
+                    return (
+                      <form
+                        onSubmit={applyCal}
+                        onPointerDown={e => e.stopPropagation()}
+                        onClick={e => e.stopPropagation()}
+                        className="pointer-events-auto absolute z-40 -translate-x-1/2 -translate-y-1/2 bg-white border-2 border-cyan-500 rounded-lg shadow-xl p-2 flex items-center gap-1.5"
+                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                      >
+                        <span className="text-xs font-semibold text-slate-700 whitespace-nowrap">{a.label}–{b.label}:</span>
+                        <input
+                          autoFocus
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          value={calDist}
+                          onChange={e => setCalDist(e.target.value)}
+                          placeholder="เมตร"
+                          className="w-20 px-1.5 py-0.5 border border-slate-300 rounded text-xs tabular-nums"
+                        />
+                        <span className="text-xs text-slate-500">ม.</span>
+                        <button type="submit" className="px-2 py-0.5 rounded bg-cyan-600 text-white text-xs font-semibold hover:bg-cyan-700">ตั้งระยะ</button>
+                        <button type="button" onClick={() => setCalPick(null)} className="px-1.5 py-0.5 rounded border border-slate-200 text-xs text-slate-500 hover:bg-slate-50">×</button>
+                      </form>
+                    );
+                  })()}
+                </div>
+              );
+            })()}
             {overlays.map((o, i) => {
               const [x0, y0, x1, y1] = o.box;
               // Distinct high-contrast colors per member type
