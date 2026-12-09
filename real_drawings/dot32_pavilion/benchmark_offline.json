@@ -2,7 +2,7 @@
   "name": "ศาลาพักคอยแหล่งท่องเที่ยวทางวัฒนธรรม (กรมการท่องเที่ยว DOT.32/2563)",
   "variant": "boq_spread.pdf",
   "engine": "pdf text layer + tesseract.js on stroke lettering",
-  "generatedAt": "2026-11-16T07:42:30.271Z",
+  "generatedAt": "2026-12-08T18:34:47.085Z",
   "report": {
     "rows": [
       {
@@ -108,10 +108,10 @@
         "key": "structural_concrete_m3",
         "label": "คอนกรีตโครงสร้าง",
         "unit": "ลบ.ม.",
-        "system": 3.3,
+        "system": 4.05,
         "boq": 8.49,
-        "diff": -5.187,
-        "pct": -61.1,
+        "diff": -4.437,
+        "pct": -52.3,
         "verdict": "off",
         "itemIds": [
           "QS-C-001",
@@ -135,7 +135,11 @@
           "QS-B-019",
           "QS-B-020",
           "QS-C-022",
-          "QS-C-024"
+          "QS-C-023",
+          "QS-C-024",
+          "QS-C-025",
+          "QS-C-026",
+          "QS-C-027"
         ],
         "boqSources": [
           {
@@ -158,10 +162,10 @@
         "key": "formwork_m2",
         "label": "ไม้แบบ (พื้นที่ผิวสัมผัส)",
         "unit": "ตร.ม.",
-        "system": 27.68,
+        "system": 39.67,
         "boq": 61.8,
-        "diff": -34.125,
-        "pct": -55.2,
+        "diff": -22.125,
+        "pct": -35.8,
         "verdict": "off",
         "itemIds": [
           "QS-C-001",
@@ -185,7 +189,11 @@
           "QS-B-019",
           "QS-B-020",
           "QS-C-022",
-          "QS-C-024"
+          "QS-C-023",
+          "QS-C-024",
+          "QS-C-025",
+          "QS-C-026",
+          "QS-C-027"
         ],
         "boqSources": [
           {
@@ -208,10 +216,10 @@
         "key": "rebar_total_kg",
         "label": "เหล็กเสริมรวม",
         "unit": "กก.",
-        "system": 231,
+        "system": 295.74,
         "boq": 806.95,
-        "diff": -575.951,
-        "pct": -71.4,
+        "diff": -511.215,
+        "pct": -63.4,
         "verdict": "off",
         "itemIds": [
           "QS-C-001",
@@ -235,7 +243,11 @@
           "QS-B-019",
           "QS-B-020",
           "QS-C-022",
-          "QS-C-024"
+          "QS-C-023",
+          "QS-C-024",
+          "QS-C-025",
+          "QS-C-026",
+          "QS-C-027"
         ],
         "boqSources": [
           {
@@ -286,10 +298,10 @@
         "key": "rebar_RB6_kg",
         "label": "เหล็ก RB6 (SR24)",
         "unit": "กก.",
-        "system": 32.34,
+        "system": 47.63,
         "boq": 88.47,
-        "diff": -56.129,
-        "pct": -63.4,
+        "diff": -40.837,
+        "pct": -46.2,
         "verdict": "off",
         "itemIds": [
           "QS-C-001",
@@ -308,7 +320,11 @@
           "QS-B-019",
           "QS-B-020",
           "QS-C-022",
-          "QS-C-024"
+          "QS-C-023",
+          "QS-C-024",
+          "QS-C-025",
+          "QS-C-026",
+          "QS-C-027"
         ],
         "boqSources": [
           {
@@ -358,10 +374,10 @@
         "key": "rebar_DB12_kg",
         "label": "เหล็ก DB12 (SD40)",
         "unit": "กก.",
-        "system": 198.66,
+        "system": 248.1,
         "boq": 517.88,
-        "diff": -319.222,
-        "pct": -61.6,
+        "diff": -269.778,
+        "pct": -52.1,
         "verdict": "off",
         "itemIds": [
           "QS-C-001",
@@ -385,7 +401,11 @@
           "QS-B-019",
           "QS-B-020",
           "QS-C-022",
-          "QS-C-024"
+          "QS-C-023",
+          "QS-C-024",
+          "QS-C-025",
+          "QS-C-026",
+          "QS-C-027"
         ],
         "boqSources": [
           {
@@ -427,19 +447,19 @@
       {
         "key": "structural_concrete_m3",
         "label": "คอนกรีตโครงสร้าง",
-        "pct": -61.1,
+        "pct": -52.3,
         "verdict": "off"
       },
       {
         "key": "formwork_m2",
         "label": "ไม้แบบ (พื้นที่ผิวสัมผัส)",
-        "pct": -55.2,
+        "pct": -35.8,
         "verdict": "off"
       },
       {
         "key": "rebar_total_kg",
         "label": "เหล็กเสริมรวม",
-        "pct": -71.4,
+        "pct": -63.4,
         "verdict": "off"
       },
       {
@@ -449,7 +469,7 @@
         "verdict": "off"
       }
     ],
-    "meanAbsPct": 64.8,
+    "meanAbsPct": 55.8,
     "boqRoundedToInteger": false,
     "notes": []
   },
@@ -561,10 +581,10 @@
         "key": "structural_concrete_m3",
         "label": "คอนกรีตโครงสร้าง",
         "unit": "ลบ.ม.",
-        "system": 3.66,
+        "system": 4.41,
         "boq": 8.49,
-        "diff": -4.827,
-        "pct": -56.9,
+        "diff": -4.077,
+        "pct": -48,
         "verdict": "off",
         "itemIds": [
           "QS-C-001",
@@ -588,7 +608,11 @@
           "QS-B-019",
           "QS-B-020",
           "QS-C-022",
+          "QS-C-023",
           "QS-C-024",
+          "QS-C-025",
+          "QS-C-026",
+          "QS-C-027",
           "QS-F-030"
         ],
         "boqSources": [
@@ -612,10 +636,10 @@
         "key": "formwork_m2",
         "label": "ไม้แบบ (พื้นที่ผิวสัมผัส)",
         "unit": "ตร.ม.",
-        "system": 28.88,
+        "system": 40.88,
         "boq": 61.8,
-        "diff": -32.925,
-        "pct": -53.3,
+        "diff": -20.925,
+        "pct": -33.9,
         "verdict": "off",
         "itemIds": [
           "QS-C-001",
@@ -639,7 +663,11 @@
           "QS-B-019",
           "QS-B-020",
           "QS-C-022",
+          "QS-C-023",
           "QS-C-024",
+          "QS-C-025",
+          "QS-C-026",
+          "QS-C-027",
           "QS-F-030"
         ],
         "boqSources": [
@@ -663,10 +691,10 @@
         "key": "rebar_total_kg",
         "label": "เหล็กเสริมรวม",
         "unit": "กก.",
-        "system": 248.4,
+        "system": 313.14,
         "boq": 806.95,
-        "diff": -558.547,
-        "pct": -69.2,
+        "diff": -493.811,
+        "pct": -61.2,
         "verdict": "off",
         "itemIds": [
           "QS-C-001",
@@ -690,7 +718,11 @@
           "QS-B-019",
           "QS-B-020",
           "QS-C-022",
+          "QS-C-023",
           "QS-C-024",
+          "QS-C-025",
+          "QS-C-026",
+          "QS-C-027",
           "QS-F-030"
         ],
         "boqSources": [
@@ -742,10 +774,10 @@
         "key": "rebar_RB6_kg",
         "label": "เหล็ก RB6 (SR24)",
         "unit": "กก.",
-        "system": 32.34,
+        "system": 47.63,
         "boq": 88.47,
-        "diff": -56.129,
-        "pct": -63.4,
+        "diff": -40.837,
+        "pct": -46.2,
         "verdict": "off",
         "itemIds": [
           "QS-C-001",
@@ -764,7 +796,11 @@
           "QS-B-019",
           "QS-B-020",
           "QS-C-022",
-          "QS-C-024"
+          "QS-C-023",
+          "QS-C-024",
+          "QS-C-025",
+          "QS-C-026",
+          "QS-C-027"
         ],
         "boqSources": [
           {
@@ -814,10 +850,10 @@
         "key": "rebar_DB12_kg",
         "label": "เหล็ก DB12 (SD40)",
         "unit": "กก.",
-        "system": 216.06,
+        "system": 265.51,
         "boq": 517.88,
-        "diff": -301.818,
-        "pct": -58.3,
+        "diff": -252.374,
+        "pct": -48.7,
         "verdict": "off",
         "itemIds": [
           "QS-C-001",
@@ -841,7 +877,11 @@
           "QS-B-019",
           "QS-B-020",
           "QS-C-022",
+          "QS-C-023",
           "QS-C-024",
+          "QS-C-025",
+          "QS-C-026",
+          "QS-C-027",
           "QS-F-030"
         ],
         "boqSources": [
@@ -885,19 +925,19 @@
       {
         "key": "structural_concrete_m3",
         "label": "คอนกรีตโครงสร้าง",
-        "pct": -56.9,
+        "pct": -48,
         "verdict": "off"
       },
       {
         "key": "formwork_m2",
         "label": "ไม้แบบ (พื้นที่ผิวสัมผัส)",
-        "pct": -53.3,
+        "pct": -33.9,
         "verdict": "off"
       },
       {
         "key": "rebar_total_kg",
         "label": "เหล็กเสริมรวม",
-        "pct": -69.2,
+        "pct": -61.2,
         "verdict": "off"
       },
       {
@@ -907,7 +947,7 @@
         "verdict": "off"
       }
     ],
-    "meanAbsPct": 61.3,
+    "meanAbsPct": 52.3,
     "boqRoundedToInteger": false,
     "notes": []
   },

@@ -9,7 +9,7 @@ import { fileIdentity, fileKey } from '../pdf/fileIdentity';
 
 interface UploadSectionProps {
   /** pages: original page numbers to read (absent = whole file); selection: what they were chosen on, checked against the file */
-  onFileUpload: (file: File, pages?: string, selection?: PageSelection) => void;
+  onFileUpload: (file: File, pages?: string, selection?: PageSelection, trackGrid?: boolean) => void;
   progress?: { message: string; frac: number } | null;
   /** stops the file read in progress */
   onCancelRead?: () => void;
@@ -68,6 +68,7 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
             busy={busy}
             onProcess={sel => { onFileUpload(pending.file, toPageSpec(sel), sel); setPending(null); }}
             onReadAll={() => { onFileUpload(pending.file); setPending(null); }}
+            onTrackGrid={sel => { onFileUpload(pending.file, toPageSpec(sel), sel, true); setPending(null); }}
             onQuickOpen={onQuickOpenPdf ? () => { onQuickOpenPdf(pending.file); setPending(null); } : undefined}
             onCancel={() => setPending(null)}
           />

@@ -2,7 +2,7 @@
   "name": "บ้านสำเร็จรูป 2 (ระบบประสานพิกัด) — กรมโยธาธิการและผังเมือง",
   "variant": "บ้านสำเร็จรูป2 (ระบบประสานพิกัด)(ฐานรากแผ่)",
   "engine": "tesseract.js (offline)",
-  "generatedAt": "2026-11-16T07:42:27.883Z",
+  "generatedAt": "2026-12-08T18:34:44.196Z",
   "report": {
     "rows": [
       {
@@ -280,10 +280,10 @@
         "key": "rebar_total_kg",
         "label": "เหล็กเสริมรวม",
         "unit": "กก.",
-        "system": 757.28,
+        "system": 2863.97,
         "boq": 1091,
-        "diff": -333.717,
-        "pct": -30.6,
+        "diff": 1772.969,
+        "pct": 162.5,
         "verdict": "off",
         "itemIds": [
           "QS-F-001",
@@ -500,11 +500,11 @@
         "key": "rebar_DB12_kg",
         "label": "เหล็ก DB12 (SD40)",
         "unit": "กก.",
-        "system": 455.62,
+        "system": 2562.3,
         "boq": 457,
-        "diff": -1.381,
-        "pct": -0.3,
-        "verdict": "match",
+        "diff": 2105.305,
+        "pct": 460.7,
+        "verdict": "off",
         "itemIds": [
           "QS-F-001",
           "QS-F-002",
@@ -705,7 +705,7 @@
       {
         "key": "rebar_total_kg",
         "label": "เหล็กเสริมรวม",
-        "pct": -30.6,
+        "pct": 162.5,
         "verdict": "off"
       },
       {
@@ -715,7 +715,7 @@
         "verdict": "close"
       }
     ],
-    "meanAbsPct": 26.7,
+    "meanAbsPct": 59.7,
     "boqRoundedToInteger": true,
     "notes": [
       "BOQ แยกคอนกรีตทับหน้าพื้นสำเร็จรูปเป็นรายการ ตร.ม. — ไม่นับรวมในคอนกรีตโครงสร้าง",
@@ -999,10 +999,10 @@
         "key": "rebar_total_kg",
         "label": "เหล็กเสริมรวม",
         "unit": "กก.",
-        "system": 757.28,
+        "system": 2863.97,
         "boq": 1091,
-        "diff": -333.717,
-        "pct": -30.6,
+        "diff": 1772.969,
+        "pct": 162.5,
         "verdict": "off",
         "itemIds": [
           "QS-F-001",
@@ -1219,11 +1219,11 @@
         "key": "rebar_DB12_kg",
         "label": "เหล็ก DB12 (SD40)",
         "unit": "กก.",
-        "system": 455.62,
+        "system": 2562.3,
         "boq": 457,
-        "diff": -1.381,
-        "pct": -0.3,
-        "verdict": "match",
+        "diff": 2105.305,
+        "pct": 460.7,
+        "verdict": "off",
         "itemIds": [
           "QS-F-001",
           "QS-F-002",
@@ -1424,7 +1424,7 @@
       {
         "key": "rebar_total_kg",
         "label": "เหล็กเสริมรวม",
-        "pct": -30.6,
+        "pct": 162.5,
         "verdict": "off"
       },
       {
@@ -1434,7 +1434,7 @@
         "verdict": "close"
       }
     ],
-    "meanAbsPct": 26.7,
+    "meanAbsPct": 59.7,
     "boqRoundedToInteger": true,
     "notes": [
       "BOQ แยกคอนกรีตทับหน้าพื้นสำเร็จรูปเป็นรายการ ตร.ม. — ไม่นับรวมในคอนกรีตโครงสร้าง",

@@ -24,8 +24,8 @@ interface SourceViewerProps {
   pageGrids?: PageGridMap;
   gridMode?: GridMode;
   onGridChange?: (page: number, next: PageGrid) => void;
-  onGridCalibrated?: (page: number, next: PageGrid) => void;
-  onBubbleCrop?: (page: number, axis: 'x' | 'y', positions: number[]) => void;
+  onGridCalibrated?: (page: number, next: PageGrid, axis: 'x' | 'y') => void;
+  onBubbleCrop?: (page: number, axis: 'x' | 'y', positions: number[], onDrawnLine: boolean[]) => void;
 }
 
 export const METHOD_LABEL: Record<EvidenceRef['method'], string> = {
@@ -36,7 +36,12 @@ export const METHOD_LABEL: Record<EvidenceRef['method'], string> = {
 };
 
 /** The label on a box: the member name the evidence starts with ("B2", "F1 @ A/2"), not the whole line read around it */
-export const boxLabel = (text?: string) => (text && !/^\S+ @ \S+$/.test(text) ? text.split(/\s/)[0] : text);
+export const boxLabel = (text?: string) => {
+  const m = text?.match(/^(\S+) @ ([A-Z?]+\/\S+)$/);
+  // a placed member reads as written on the plan: "F(0.90x0.90x0.30) at A1"
+  if (m) return `${m[1].replace(/^F\(?(\d[\d.X]*)\)?$/, (_, d: string) => `F(${d.toLowerCase()})`)} at ${m[2].replace(/\//g, '')}`;
+  return text && !/^\S+ @ \S+$/.test(text) ? text.split(/\s/)[0] : text;
+};
 
 /**
  * The drawing page an extracted value came from, opened at the read region,
@@ -104,8 +109,8 @@ export const SourceViewer: React.FC<SourceViewerProps> = ({
         grid={pageGrids?.[currentPage]}
         gridMode={gridMode}
         onGridChange={onGridChange ? next => onGridChange(currentPage, next) : undefined}
-        onGridCalibrated={onGridCalibrated ? next => onGridCalibrated(currentPage, next) : undefined}
-        onBubbleCrop={onBubbleCrop ? (axis, pos) => onBubbleCrop(currentPage, axis, pos) : undefined}
+        onGridCalibrated={onGridCalibrated ? (next, axis) => onGridCalibrated(currentPage, next, axis) : undefined}
+        onBubbleCrop={onBubbleCrop ? (axis, pos, on) => onBubbleCrop(currentPage, axis, pos, on) : undefined}
         toolbarLeft={
           <>
             {totalPages > 1 && (

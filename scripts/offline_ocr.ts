@@ -72,6 +72,8 @@ for (const p of parsePages(spec)) {
   const r = await ocrPdfPage(page as any, p, {
     worker: (paddleEng ?? worker) as any, extraWorkers: extraFlat as any, turnedWorkers: paddleEng ? [paddleEngTurned, ...extraFlat] as any : undefined, labelWorkers: labelWorkers as any, tilesToo: !!process.env.TILES_TOO,
     OPS: OPS as any,
+    // ROI=1: OCR only the grid area, as the app does after "ตรวจกริดก่อนอ่าน"
+    roi: process.env.ROI === '1' ? 'auto' : 'off',
     // same as the app, the same gray pixels without PNG encoding
     toImage: (d, w, h) => { const img = Buffer.concat([Buffer.from(`P5\n${w} ${h}\n255\n`), Buffer.from(d.buffer, d.byteOffset, d.byteLength)]); rasters.set(img, { data: d, width: w, height: h }); return img; },
     renderPage: (pg, _scale, rot, prepared) => embeddedImage(pg, rot, prepared),
@@ -86,7 +88,7 @@ for (const p of parsePages(spec)) {
       });
     } : undefined,
   }, Number(process.env.OCR_DPI || 300) / 72);
-  console.log(`p${p} ${r.kind} strokes=${r.smallStrokes} words=${r.words.length} ${Date.now() - t0}ms`);
+  console.log(`p${p} ${r.kind} strokes=${r.smallStrokes} words=${r.words.length} ${Date.now() - t0}ms roi=${r.roi && r.roi.areaFrac < 1 ? `${Math.round(r.roi.areaFrac * 100)}%` : 'full'}`);
   results.push(r);
 }
 await worker.terminate();

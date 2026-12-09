@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Maximize2, Minimize2, ZoomIn, ZoomOut, Scan, Crosshair } from 'lucide-react';
-import { calibrateGridPairDistance, detectBubblePositionsFromProfile, shiftPageGrid, type PageGrid } from '../engine/projectTools';
+import { calibrateGridPairDistance, detectBubblesInCrop, shiftPageGrid, snapToDrawnLine, type PageGrid } from '../engine/projectTools';
 
 export type GridMode = 'off' | 'view' | 'edit' | 'calibrate' | 'crop';
 
@@ -32,12 +32,16 @@ interface PdfViewerProps {
   grid?: PageGrid;
   gridMode?: GridMode;
   onGridChange?: (next: PageGrid) => void;
-  onGridCalibrated?: (next: PageGrid) => void;
+  onGridCalibrated?: (next: PageGrid, axis: 'x' | 'y') => void;
   /** Called when user drags a marquee over a row/column of grid bubbles in 'crop' mode */
-  onBubbleCrop?: (axis: 'x' | 'y', positions: number[]) => void;
+  onBubbleCrop?: (axis: 'x' | 'y', positions: number[], onDrawnLine: boolean[]) => void;
 }
 
 interface View { s: number; tx: number; ty: number }
+
+// gridline ink: indigo of a setting-out line; red where the line is not on the gridline drawn on the sheet
+const GRID_INK = '#2343C4';
+const GRID_OFF = '#B4232F';
 
 /**
  * A drawing page you can read like paper: drag to pan, wheel or buttons to zoom,
@@ -109,6 +113,48 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
     return () => { alive = false; };
   }, [page, pageUrl, wantDpi, img?.dpi]);
 
+  // Bubbles are found on a 300 dpi render (the view may show 110 dpi, where one pixel is 0.23 mm of paper),
+  // then each line is moved onto the gridline drawn from its bubble when there is one.
+  const readBubbles = async (bx0: number, by0: number, bx1: number, by1: number) => {
+    const im = new Image();
+    im.src = await pageUrl(page, 300);
+    await im.decode();
+    const W = im.naturalWidth, H = im.naturalHeight;
+    const axis: 'x' | 'y' = (bx1 - bx0) * W >= (by1 - by0) * H ? 'x' : 'y';
+    const mask = (x: number, y: number, w: number, h: number, cw: number, ch: number) => {
+      const c = document.createElement('canvas');
+      c.width = cw;
+      c.height = ch;
+      const ctx = c.getContext('2d')!;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.drawImage(im, x, y, w, h, 0, 0, cw, ch);
+      const data = ctx.getImageData(0, 0, cw, ch).data;
+      const dark = new Uint8Array(cw * ch);
+      for (let k = 0; k < dark.length; k++) dark[k] = 0.299 * data[k * 4] + 0.587 * data[k * 4 + 1] + 0.114 * data[k * 4 + 2] < 195 ? 1 : 0;
+      return dark;
+    };
+    const sx = Math.floor(bx0 * W), sy = Math.floor(by0 * H);
+    const sw = Math.max(4, Math.ceil(bx1 * W) - sx), sh = Math.max(4, Math.ceil(by1 * H) - sy);
+    const scale = Math.min(1, 3000 / Math.max(sw, sh)); // shortcut: very large boxes are read scaled down, only a whole A0 row reaches this
+    const cw = Math.max(8, Math.round(sw * scale)), ch = Math.max(8, Math.round(sh * scale));
+    const found = detectBubblesInCrop(mask(sx, sy, sw, sh, cw, ch), cw, ch, axis);
+    if (found.length < 2) return;
+    // the sheet around the row, full resolution, reaching 6 radii past the box on both sides across it
+    const k = sw / cw;
+    const reach = Math.ceil(6 * Math.max(...found.map(f => f.r)) * k);
+    const ox = axis === 'x' ? sx : Math.max(0, sx - reach), oy = axis === 'x' ? Math.max(0, sy - reach) : sy;
+    const ow = axis === 'x' ? sw : Math.min(W, sx + sw + reach) - ox, oh = axis === 'x' ? Math.min(H, sy + sh + reach) - oy : sh;
+    const sheet = mask(ox, oy, ow, oh, ow, oh);
+    const along0 = axis === 'x' ? sx : sy, across0 = axis === 'x' ? sy - oy : sx - ox, size = axis === 'x' ? W : H;
+    const lines = found.map(f => {
+      const c = f.c * k, r = f.r * k;
+      const on = snapToDrawnLine(sheet, ow, oh, axis, c, f.across * k + across0, r);
+      return { pos: (along0 + (on ?? c)) / size, onDrawnLine: on !== null };
+    });
+    onBubbleCrop?.(axis, lines.map(l => l.pos), lines.map(l => l.onDrawnLine));
+  };
+
   const fit = useCallback((): View => {
     if (!img || !size.w) return { s: 1, tx: 0, ty: 0 };
     const s = Math.min(1, size.h / (img.ar * size.w));
@@ -155,6 +201,90 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
   }, [size.w, size.h]);
 
   const pw = size.w * view.s, ph = img ? size.w * img.ar * view.s : 0;
+  const showGrid = !!grid && gridMode !== 'off';
+  const isEdit = gridMode === 'edit' && !!onGridChange;
+  const isCal = gridMode === 'calibrate' && !!onGridChange;
+  const minX = grid?.x.length ? Math.min(...grid.x.map(l => l.pos)) : 0.2;
+  const minY = grid?.y.length ? Math.min(...grid.y.map(l => l.pos)) : 0.2;
+  const maxY = grid?.y.length ? Math.max(...grid.y.map(l => l.pos)) : 0.8;
+  const lineTitle = (axis: 'x' | 'y', l: PageGrid['x'][number]) =>
+    isEdit ? 'ลากเพื่อปรับตำแหน่งเส้นกริด (ดับเบิลคลิกที่ชื่อบนขอบเพื่อเปลี่ยนชื่อ)'
+      : isCal ? 'คลิกเลือก 2 เส้นเพื่อกำหนดระยะจริง'
+      : `กริด ${l.label}${l.onDrawnLine === false ? ' · ยังไม่ได้วางทับเส้นกริดในแบบ' : l.onDrawnLine ? ' · วางทับเส้นกริดในแบบแล้ว' : ''}`;
+  const pickLine = (axis: 'x' | 'y', idx: number, e: React.MouseEvent) => {
+    if (!isCal || !grid) return;
+    e.stopPropagation();
+    if (!calPick || calPick.axis !== axis || calPick.idxB !== undefined) {
+      setCalPick({ axis, idxA: idx });
+      setCalDist('');
+    } else if (calPick.idxA !== idx) {
+      const arr = grid[axis];
+      const cur = Math.abs(arr[idx].offsetM - arr[calPick.idxA].offsetM);
+      setCalPick({ axis, idxA: calPick.idxA, idxB: idx });
+      setCalDist(cur > 0 ? cur.toFixed(2) : '');
+    }
+  };
+  const applyCal = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!grid || !calPick || calPick.idxB === undefined || !onGridChange) return;
+    const d = Number(calDist);
+    if (!Number.isFinite(d) || d <= 0) return;
+    // adjacent lines: set that bay only, so bays already entered stay as typed; other pairs (e.g. the overall size) rescale the axis
+    const next = calibrateGridPairDistance(grid, calPick.axis, calPick.idxA, calPick.idxB, d, Math.abs(calPick.idxA - calPick.idxB) !== 1);
+    onGridChange(next);
+    onGridCalibrated?.(next, calPick.axis);
+    setCalPick(null);
+    setCalDist('');
+  };
+  const rename = (axis: 'x' | 'y', idx: number) => {
+    if (!grid || !isEdit || !onGridChange) return;
+    const name = window.prompt(axis === 'x' ? 'ชื่อเส้นกริดแนวตั้ง:' : 'ชื่อเส้นกริดแนวนอน:', grid[axis][idx].label);
+    if (name && name.trim()) onGridChange({ ...grid, [axis]: grid[axis].map((it, i) => (i === idx ? { ...it, label: name.trim() } : it)) });
+  };
+  // one rail: a hollow bubble per gridline at its screen position, and each bay's distance between two bubbles
+  const railItems = (axis: 'x' | 'y') => {
+    if (!grid) return [];
+    const at = (pos: number) => (axis === 'x' ? view.tx + pos * pw : view.ty + pos * ph);
+    const place = (v: number): React.CSSProperties => (axis === 'x' ? { left: v, top: 18 } : { top: v, left: 24 });
+    const arr = grid[axis];
+    const out: React.ReactNode[] = arr.slice(0, -1).map((a, i) => {
+      const b = arr[i + 1];
+      const span = Math.abs(b.offsetM - a.offsetM);
+      const gap = Math.abs(at(b.pos) - at(a.pos));
+      if (gap < 44) return null; // no room between the two bubbles
+      return (
+        <span
+          key={`d${axis}${i}`}
+          className="absolute -translate-x-1/2 -translate-y-1/2 text-[11px] font-semibold tabular-nums whitespace-nowrap px-1 rounded"
+          style={{ ...place((at(a.pos) + at(b.pos)) / 2), color: span > 0 ? '#1B2230' : GRID_OFF, background: 'rgba(242,244,248,0.94)', ...(axis === 'y' ? { writingMode: 'vertical-rl', transform: 'translate(-50%, -50%) rotate(180deg)' } : {}) }}
+          title={span > 0 ? `ระยะ ${a.label} ถึง ${b.label}` : `ยังไม่ได้ใส่ระยะ ${a.label} ถึง ${b.label}: กด "ปรับระยะ 2 เส้น" แล้วคลิก 2 เส้นนี้`}
+        >
+          {span > 0 ? span.toFixed(2) : '?'}
+        </span>
+      );
+    });
+    arr.forEach((l, idx) => {
+      const picked = calPick?.axis === axis && (calPick.idxA === idx || calPick.idxB === idx);
+      const ink = l.onDrawnLine === false ? GRID_OFF : GRID_INK;
+      out.push(
+        <button
+          key={`b${axis}${idx}`}
+          type="button"
+          className={`absolute -translate-x-1/2 -translate-y-1/2 w-7 h-7 rounded-full border-2 bg-white text-[12px] font-bold leading-none flex items-center justify-center pointer-events-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 ${isCal || isEdit ? 'cursor-pointer' : 'cursor-default'}`}
+          style={{ ...place(at(l.pos)), borderColor: ink, color: picked ? '#FFFFFF' : ink, background: picked ? ink : '#FFFFFF' }}
+          title={lineTitle(axis, l)}
+          aria-label={`เส้นกริด ${l.label}`}
+          onPointerDown={e => e.stopPropagation()}
+          onClick={e => pickLine(axis, idx, e)}
+          onDoubleClick={e => { e.stopPropagation(); rename(axis, idx); }}
+        >
+          {l.label}
+        </button>,
+      );
+    });
+    return out;
+  };
+
   const btn = 'h-8 min-w-8 px-2 inline-flex items-center justify-center gap-1 rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 text-xs font-medium';
 
   const fillHeight = full || height === '100%';
@@ -200,7 +330,7 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
             const nx = Math.max(0.02, Math.min(0.98, (e.clientX - rect.left - view.tx) / pw));
             const ny = Math.max(0.02, Math.min(0.98, (e.clientY - rect.top - view.ty) / ph));
             if (gd.kind === 'line') {
-              const nextAxis = grid[gd.axis].map((l, i) => (i === gd.idx ? { ...l, pos: Number((gd.axis === 'x' ? nx : ny).toFixed(4)) } : l));
+              const nextAxis = grid[gd.axis].map((l, i) => (i === gd.idx ? { ...l, pos: Number((gd.axis === 'x' ? nx : ny).toFixed(4)), onDrawnLine: undefined } : l));
               onGridChange(gd.axis === 'x' ? { ...grid, x: nextAxis } : { ...grid, y: nextAxis });
             } else {
               const dx = (e.clientX - gd.startX) / pw;
@@ -221,39 +351,7 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
             const by0 = Math.min(cropBox.y0, cropBox.y1);
             const by1 = Math.max(cropBox.y0, cropBox.y1);
             setCropBox(null);
-            const im = imgRef.current;
-            if (onBubbleCrop && im && im.naturalWidth > 0 && bx1 - bx0 > 0.015 && by1 - by0 > 0.015) {
-              const axis: 'x' | 'y' = (bx1 - bx0) * im.naturalWidth >= (by1 - by0) * im.naturalHeight ? 'x' : 'y';
-              const sx = Math.floor(bx0 * im.naturalWidth);
-              const sy = Math.floor(by0 * im.naturalHeight);
-              const sw = Math.max(4, Math.ceil((bx1 - bx0) * im.naturalWidth));
-              const sh = Math.max(4, Math.ceil((by1 - by0) * im.naturalHeight));
-              const scale = Math.min(1, 700 / Math.max(sw, sh));
-              const cw = Math.max(8, Math.round(sw * scale));
-              const ch = Math.max(8, Math.round(sh * scale));
-              const c = document.createElement('canvas');
-              c.width = cw;
-              c.height = ch;
-              const ctx = c.getContext('2d');
-              if (ctx) {
-                ctx.fillStyle = '#FFFFFF';
-                ctx.fillRect(0, 0, cw, ch);
-                ctx.drawImage(im, sx, sy, sw, sh, 0, 0, cw, ch);
-                const data = ctx.getImageData(0, 0, cw, ch).data;
-                const bins = axis === 'x' ? cw : ch;
-                const cross = axis === 'x' ? ch : cw;
-                const profile = new Array<number>(bins).fill(0);
-                for (let y = 0; y < ch; y++) {
-                  for (let x = 0; x < cw; x++) {
-                    const idx = (y * cw + x) * 4;
-                    const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-                    if (lum < 195) profile[axis === 'x' ? x : y] += 1 / cross;
-                  }
-                }
-                const positions = detectBubblePositionsFromProfile(profile, axis === 'x' ? bx0 : by0, axis === 'x' ? bx1 : by1);
-                if (positions.length >= 2) onBubbleCrop(axis, positions);
-              }
-            }
+            if (onBubbleCrop && bx1 - bx0 > 0.015 && by1 - by0 > 0.015) void readBubbles(bx0, by0, bx1, by1);
             return;
           }
           if (gridDrag.current) {
@@ -300,198 +398,92 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
                 </div>
               );
             })()}
-            {grid && gridMode !== 'off' && (() => {
-              const xs = grid.x;
-              const ys = grid.y;
-              const minX = xs.length ? Math.min(...xs.map(l => l.pos)) : 0.2;
-              const minY = ys.length ? Math.min(...ys.map(l => l.pos)) : 0.2;
-              const maxY = ys.length ? Math.max(...ys.map(l => l.pos)) : 0.8;
-              const isEdit = gridMode === 'edit' && !!onGridChange;
-              const isCal = gridMode === 'calibrate' && !!onGridChange;
-              const handleLineClick = (axis: 'x' | 'y', idx: number, e: React.MouseEvent) => {
-                if (!isCal) return;
-                e.stopPropagation();
-                if (!calPick || calPick.axis !== axis || calPick.idxB !== undefined) {
-                  setCalPick({ axis, idxA: idx });
-                  setCalDist('');
-                } else if (calPick.idxA !== idx) {
-                  const arr = grid[axis];
-                  const cur = Math.abs(arr[idx].offsetM - arr[calPick.idxA].offsetM);
-                  setCalPick({ axis, idxA: calPick.idxA, idxB: idx });
-                  setCalDist(cur > 0 ? cur.toFixed(2) : '');
-                }
-              };
-              const applyCal = (e: React.FormEvent) => {
-                e.preventDefault();
-                if (!calPick || calPick.idxB === undefined || !onGridChange) return;
-                const d = Number(calDist);
-                if (!Number.isFinite(d) || d <= 0) return;
-                const next = calibrateGridPairDistance(grid, calPick.axis, calPick.idxA, calPick.idxB, d);
-                onGridChange(next);
-                onGridCalibrated?.(next);
-                setCalPick(null);
-                setCalDist('');
-              };
-              return (
-                <div className="absolute inset-0 pointer-events-none z-20">
-                  {/* Vertical (X) gridlines */}
-                  {xs.map((l, idx) => {
-                    const picked = calPick?.axis === 'x' && (calPick.idxA === idx || calPick.idxB === idx);
-                    return (
-                      <div
-                        key={`gx-${idx}`}
-                        className={`absolute top-0 bottom-0 ${isEdit ? 'pointer-events-auto cursor-ew-resize' : isCal ? 'pointer-events-auto cursor-pointer' : ''}`}
-                        style={{ left: `${l.pos * 100}%`, width: isEdit || isCal ? 14 : 2, transform: 'translateX(-50%)' }}
-                        onPointerDown={e => {
-                          if (!isEdit) return;
-                          e.stopPropagation();
-                          wrap.current?.setPointerCapture?.(e.pointerId);
-                          gridDrag.current = { kind: 'line', axis: 'x', idx };
-                        }}
-                        onClick={e => handleLineClick('x', idx, e)}
-                      >
-                        <div className={`mx-auto h-full border-l-2 border-dashed ${picked ? 'border-cyan-500' : 'border-amber-400/90'}`} style={{ width: 0 }} />
-                        <div
-                          className={`absolute left-1/2 -translate-x-1/2 -translate-y-full px-1.5 py-0.5 rounded text-[11px] font-bold shadow-sm select-none whitespace-nowrap ${picked ? 'bg-cyan-500 text-white ring-2 ring-cyan-200' : 'bg-amber-400 text-slate-900'}`}
-                          style={{ top: `${Math.max(0.05, minY - 0.015) * 100}%` }}
-                          title={isEdit ? 'ลากเพื่อปรับตำแหน่งเส้นกริด (ดับเบิลคลิกเพื่อเปลี่ยนชื่อ)' : isCal ? 'คลิกเลือก 2 เส้นเพื่อกำหนดระยะจริง' : `กริด ${l.label} (${l.offsetM} ม.)`}
-                          onDoubleClick={e => {
-                            if (!isEdit || !onGridChange) return;
-                            e.stopPropagation();
-                            const name = window.prompt('ชื่อเส้นกริดแนวตั้ง:', l.label);
-                            if (name && name.trim()) {
-                              onGridChange({ ...grid, x: grid.x.map((it, i) => (i === idx ? { ...it, label: name.trim() } : it)) });
-                            }
-                          }}
-                        >
-                          {l.label}
-                        </div>
-                      </div>
-                    );
-                  })}
-
-                  {/* Horizontal (Y) gridlines */}
-                  {ys.map((l, idx) => {
-                    const picked = calPick?.axis === 'y' && (calPick.idxA === idx || calPick.idxB === idx);
-                    return (
-                      <div
-                        key={`gy-${idx}`}
-                        className={`absolute left-0 right-0 ${isEdit ? 'pointer-events-auto cursor-ns-resize' : isCal ? 'pointer-events-auto cursor-pointer' : ''}`}
-                        style={{ top: `${l.pos * 100}%`, height: isEdit || isCal ? 14 : 2, transform: 'translateY(-50%)' }}
-                        onPointerDown={e => {
-                          if (!isEdit) return;
-                          e.stopPropagation();
-                          wrap.current?.setPointerCapture?.(e.pointerId);
-                          gridDrag.current = { kind: 'line', axis: 'y', idx };
-                        }}
-                        onClick={e => handleLineClick('y', idx, e)}
-                      >
-                        <div className={`my-auto w-full border-t-2 border-dashed ${picked ? 'border-cyan-500' : 'border-amber-400/90'}`} style={{ height: 0 }} />
-                        <div
-                          className={`absolute top-1/2 -translate-y-1/2 -translate-x-full px-1.5 py-0.5 rounded text-[11px] font-bold shadow-sm select-none whitespace-nowrap ${picked ? 'bg-cyan-500 text-white ring-2 ring-cyan-200' : 'bg-amber-400 text-slate-900'}`}
-                          style={{ left: `${Math.max(0.05, minX - 0.015) * 100}%` }}
-                          title={isEdit ? 'ลากเพื่อปรับตำแหน่งเส้นกริด (ดับเบิลคลิกเพื่อเปลี่ยนชื่อ)' : isCal ? 'คลิกเลือก 2 เส้นเพื่อกำหนดระยะจริง' : `กริด ${l.label} (${l.offsetM} ม.)`}
-                          onDoubleClick={e => {
-                            if (!isEdit || !onGridChange) return;
-                            e.stopPropagation();
-                            const name = window.prompt('ชื่อเส้นกริดแนวนอน:', l.label);
-                            if (name && name.trim()) {
-                              onGridChange({ ...grid, y: grid.y.map((it, i) => (i === idx ? { ...it, label: name.trim() } : it)) });
-                            }
-                          }}
-                        >
-                          {l.label}
-                        </div>
-                      </div>
-                    );
-                  })}
-
-                  {/* Span dimension pills between adjacent X lines */}
-                  {xs.slice(0, -1).map((a, i) => {
-                    const b = xs[i + 1];
-                    const span = Math.abs(b.offsetM - a.offsetM);
-                    return (
-                      <span
-                        key={`sx-${i}`}
-                        className="absolute -translate-x-1/2 px-1 py-0.5 rounded bg-slate-900/75 text-amber-200 text-[10px] font-mono tabular-nums"
-                        style={{ left: `${((a.pos + b.pos) / 2) * 100}%`, top: `${Math.max(0.02, minY - 0.055) * 100}%` }}
-                      >
-                        {span.toFixed(2)}m
-                      </span>
-                    );
-                  })}
-
-                  {/* Span dimension pills between adjacent Y lines */}
-                  {ys.slice(0, -1).map((a, i) => {
-                    const b = ys[i + 1];
-                    const span = Math.abs(b.offsetM - a.offsetM);
-                    return (
-                      <span
-                        key={`sy-${i}`}
-                        className="absolute -translate-y-1/2 -translate-x-full px-1 py-0.5 rounded bg-slate-900/75 text-amber-200 text-[10px] font-mono tabular-nums"
-                        style={{ left: `${Math.max(0.04, minX - 0.045) * 100}%`, top: `${((a.pos + b.pos) / 2) * 100}%` }}
-                      >
-                        {span.toFixed(2)}m
-                      </span>
-                    );
-                  })}
-
-                  {/* Cyan X/Y origin drag handle (bottom-left intersection) */}
-                  {xs.length > 0 && ys.length > 0 && (
+            {showGrid && (
+              <div className="absolute inset-0 pointer-events-none z-20">
+                {(['x', 'y'] as const).flatMap(axis => grid[axis].map((l, idx) => {
+                  const vert = axis === 'x';
+                  const picked = calPick?.axis === axis && (calPick.idxA === idx || calPick.idxB === idx);
+                  const ink = l.onDrawnLine === false ? GRID_OFF : GRID_INK;
+                  return (
                     <div
-                      className={`absolute ${isEdit ? 'pointer-events-auto cursor-move' : ''}`}
-                      style={{ left: `${minX * 100}%`, top: `${maxY * 100}%` }}
-                      title={isEdit ? 'ลากจุดกำเนิด X/Y เพื่อขยับผังกริดทั้งแผ่นของหน้านี้' : 'จุดกำเนิดผังกริด'}
+                      key={`g${axis}-${idx}`}
+                      className={`absolute ${isEdit ? `pointer-events-auto ${vert ? 'cursor-ew-resize' : 'cursor-ns-resize'}` : isCal ? 'pointer-events-auto cursor-pointer' : ''}`}
+                      style={vert
+                        ? { left: `${l.pos * 100}%`, top: 0, bottom: 0, width: 14, transform: 'translateX(-50%)' }
+                        : { top: `${l.pos * 100}%`, left: 0, right: 0, height: 14, transform: 'translateY(-50%)' }}
+                      title={lineTitle(axis, l)}
                       onPointerDown={e => {
                         if (!isEdit) return;
                         e.stopPropagation();
                         wrap.current?.setPointerCapture?.(e.pointerId);
-                        gridDrag.current = { kind: 'origin', startX: e.clientX, startY: e.clientY, snapshot: grid };
+                        gridDrag.current = { kind: 'line', axis, idx };
                       }}
+                      onClick={e => pickLine(axis, idx, e)}
                     >
-                      <div className="w-3 h-3 -ml-1.5 -mt-1.5 rounded-full bg-cyan-400 border-2 border-white shadow" />
-                      <div className="absolute left-0 top-0 w-10 h-0.5 bg-cyan-400" />
-                      <span className="absolute left-11 -top-2 text-[10px] font-bold text-cyan-500">X</span>
-                      <div className="absolute left-0 -top-10 w-0.5 h-10 bg-cyan-400" />
-                      <span className="absolute -left-2 -top-13 text-[10px] font-bold text-cyan-500">Y</span>
+                      {/* a see-through band with a hairline core: the drawn gridline should run inside the band */}
+                      <div className="absolute" style={vert
+                        ? { left: '50%', top: 0, bottom: 0, width: picked ? 10 : 6, transform: 'translateX(-50%)', background: ink, opacity: picked ? 0.28 : 0.14 }
+                        : { top: '50%', left: 0, right: 0, height: picked ? 10 : 6, transform: 'translateY(-50%)', background: ink, opacity: picked ? 0.28 : 0.14 }} />
+                      <div className="absolute" style={vert
+                        ? { left: '50%', top: 0, bottom: 0, width: picked ? 2 : 1, transform: 'translateX(-50%)', background: ink }
+                        : { top: '50%', left: 0, right: 0, height: picked ? 2 : 1, transform: 'translateY(-50%)', background: ink }} />
                     </div>
-                  )}
+                  );
+                }))}
 
-                  {/* Inline 2-line calibration popover */}
-                  {isCal && calPick && calPick.idxB !== undefined && (() => {
-                    const arr = grid[calPick.axis];
-                    const a = arr[calPick.idxA], b = arr[calPick.idxB];
-                    if (!a || !b) return null;
-                    const leftPct = calPick.axis === 'x' ? ((a.pos + b.pos) / 2) * 100 : Math.min(80, (minX + 0.08) * 100);
-                    const topPct = calPick.axis === 'y' ? ((a.pos + b.pos) / 2) * 100 : Math.min(80, (minY + 0.08) * 100);
-                    return (
-                      <form
-                        onSubmit={applyCal}
-                        onPointerDown={e => e.stopPropagation()}
-                        onClick={e => e.stopPropagation()}
-                        className="pointer-events-auto absolute z-40 -translate-x-1/2 -translate-y-1/2 bg-white border-2 border-cyan-500 rounded-lg shadow-xl p-2 flex items-center gap-1.5"
-                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-                      >
-                        <span className="text-xs font-semibold text-slate-700 whitespace-nowrap">{a.label}–{b.label}:</span>
-                        <input
-                          autoFocus
-                          type="number"
-                          step="0.01"
-                          min="0.01"
-                          value={calDist}
-                          onChange={e => setCalDist(e.target.value)}
-                          placeholder="เมตร"
-                          className="w-20 px-1.5 py-0.5 border border-slate-300 rounded text-xs tabular-nums"
-                        />
-                        <span className="text-xs text-slate-500">ม.</span>
-                        <button type="submit" className="px-2 py-0.5 rounded bg-cyan-600 text-white text-xs font-semibold hover:bg-cyan-700">ตั้งระยะ</button>
-                        <button type="button" onClick={() => setCalPick(null)} className="px-1.5 py-0.5 rounded border border-slate-200 text-xs text-slate-500 hover:bg-slate-50">×</button>
-                      </form>
-                    );
-                  })()}
-                </div>
-              );
-            })()}
+                {/* X/Y origin drag handle (bottom-left intersection) */}
+                {grid.x.length > 0 && grid.y.length > 0 && (
+                  <div
+                    className={`absolute ${isEdit ? 'pointer-events-auto cursor-move' : ''}`}
+                    style={{ left: `${minX * 100}%`, top: `${maxY * 100}%` }}
+                    title={isEdit ? 'ลากจุดกำเนิด X/Y เพื่อขยับผังกริดทั้งแผ่นของหน้านี้' : 'จุดกำเนิดผังกริด'}
+                    onPointerDown={e => {
+                      if (!isEdit) return;
+                      e.stopPropagation();
+                      wrap.current?.setPointerCapture?.(e.pointerId);
+                      gridDrag.current = { kind: 'origin', startX: e.clientX, startY: e.clientY, snapshot: grid };
+                    }}
+                  >
+                    <div className="w-3 h-3 -ml-1.5 -mt-1.5 rounded-full border-2 border-white shadow" style={{ background: GRID_INK }} />
+                    {isEdit && <span className="absolute left-2 top-1 text-[10px] font-semibold whitespace-nowrap" style={{ color: GRID_INK }}>ลากเพื่อย้ายทั้งผัง</span>}
+                  </div>
+                )}
+
+                {/* Inline 2-line calibration popover */}
+                {isCal && calPick && calPick.idxB !== undefined && (() => {
+                  const arr = grid[calPick.axis];
+                  const a = arr[calPick.idxA], b = arr[calPick.idxB];
+                  if (!a || !b) return null;
+                  const leftPct = calPick.axis === 'x' ? ((a.pos + b.pos) / 2) * 100 : Math.min(80, (minX + 0.08) * 100);
+                  const topPct = calPick.axis === 'y' ? ((a.pos + b.pos) / 2) * 100 : Math.min(80, (minY + 0.08) * 100);
+                  return (
+                    <form
+                      onSubmit={applyCal}
+                      onPointerDown={e => e.stopPropagation()}
+                      onClick={e => e.stopPropagation()}
+                      className="pointer-events-auto absolute z-40 -translate-x-1/2 -translate-y-1/2 bg-white border-2 rounded-lg shadow-xl p-2 flex items-center gap-1.5"
+                      style={{ left: `${leftPct}%`, top: `${topPct}%`, borderColor: GRID_INK }}
+                    >
+                      <label htmlFor="grid-cal-dist" className="text-xs font-semibold text-slate-700 whitespace-nowrap">ระยะ {a.label} ถึง {b.label}</label>
+                      <input
+                        id="grid-cal-dist"
+                        autoFocus
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        value={calDist}
+                        onChange={e => setCalDist(e.target.value)}
+                        placeholder="เมตร"
+                        className="w-20 px-1.5 py-0.5 border border-slate-300 rounded text-xs tabular-nums"
+                      />
+                      <span className="text-xs text-slate-500">ม.</span>
+                      <button type="submit" className="px-2 py-0.5 rounded text-white text-xs font-semibold" style={{ background: GRID_INK }}>ตั้งระยะ</button>
+                      <button type="button" onClick={() => setCalPick(null)} aria-label="ยกเลิก" className="px-1.5 py-0.5 rounded border border-slate-200 text-xs text-slate-500 hover:bg-slate-50">×</button>
+                    </form>
+                  );
+                })()}
+              </div>
+            )}
             {overlays.map((o, i) => {
               const [x0, y0, x1, y1] = o.box;
               // Distinct high-contrast colors per member type
@@ -549,6 +541,18 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
               );
             })}
           </div>
+        )}
+        {/* edge rails: grid names and bay distances stay at the viewer's edges, off the drawing, while it pans and zooms */}
+        {showGrid && img && (grid.x.length > 0 || grid.y.length > 0) && (
+          <>
+            <div className="absolute top-0 left-0 right-0 h-9 z-30 pointer-events-none border-b" style={{ background: 'rgba(242,244,248,0.94)', borderColor: '#C9D0DC' }}>
+              {railItems('x').map(it => it)}
+            </div>
+            <div className="absolute top-0 bottom-0 left-0 w-12 z-30 pointer-events-none border-r" style={{ background: 'rgba(242,244,248,0.94)', borderColor: '#C9D0DC' }}>
+              {railItems('y').map(it => it)}
+            </div>
+            <div className="absolute top-0 left-0 w-12 h-9 z-30 border-b border-r" style={{ background: '#F2F4F8', borderColor: '#C9D0DC' }} />
+          </>
         )}
         {!img && !failed && <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-500">กำลังเปิดหน้า {page}…</div>}
         {failed && <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-500">เปิดหน้านี้ไม่ได้ — โหลดไฟล์แบบอีกครั้ง</div>}

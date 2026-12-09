@@ -19,6 +19,8 @@ interface Props {
   onReadAll: () => void;
   /** open PDF immediately for manual gridline + click-to-place without running OCR */
   onQuickOpen?: () => void;
+  /** optional step: inspect/adjust detected gridlines on selected pages before OCR */
+  onTrackGrid?: (selection: PageSelection) => void;
   onCancel: () => void;
   busy: boolean;
 }
@@ -85,17 +87,17 @@ const Thumb: React.FC<{
       {tag && (
         <span
           className={`text-xs truncate max-w-full ${tag.skip ? 'text-slate-400' : tag.sheetId ? 'text-emerald-600' : 'text-amber-600'}`}
-          title={tag.skip ? tag.reason : tag.sheetId ? undefined : 'อ่านมุมกระดาษไม่ออก — โหมดอัตโนมัติจะอ่านหน้านี้เต็มหน้า'}
+          title={tag.reason ?? (tag.sheetId ? undefined : 'อ่านมุมกระดาษไม่ออก — โหมดอัตโนมัติจะอ่านหน้านี้เต็มหน้า')}
         >
-          {/* no sheet code read: the sort could not decide, so it is not called structural */}
-          {tag.skip ? (tag.sheetId ?? 'ข้าม') : tag.sheetId ? `โครงสร้าง ${tag.sheetId}` : 'ไม่แน่ใจ'}
+          {/* no sheet code read: the sort could not decide, so it is not called structural; a reason here means the OCR itself failed */}
+          {tag.skip ? (tag.sheetId ?? 'ข้าม') : tag.sheetId ? `โครงสร้าง ${tag.sheetId}` : tag.reason ? 'OCR ล้มเหลว' : 'ไม่แน่ใจ'}
         </span>
       )}
     </label>
   );
 };
 
-export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onReadAll, onQuickOpen, onCancel, busy }) => {
+export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onReadAll, onQuickOpen, onTrackGrid, onCancel, busy }) => {
   const [doc, setDoc] = useState<PdfDoc | null>(null);
   const [error, setError] = useState('');
   const [sel, setSel] = useState<PageSelection | null>(null);
@@ -170,6 +172,7 @@ export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onRea
 
   const btn = 'px-2.5 py-1 rounded-md border border-slate-300 text-sm hover:bg-slate-50';
   const structuralPages = Object.entries(sorted).filter(([, v]) => !v.skip && v.sheetId).map(([p]) => Number(p));
+  const ocrFailed = Object.values(sorted).filter(v => !v.skip && !v.sheetId && v.reason);
   return (
     <div data-page-selector={fileHash} className="space-y-3">
       <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -200,6 +203,7 @@ export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onRea
             เลือกตามที่ระบบคัด ({structuralPages.length} หน้า)
           </button>
         )}
+        {ocrFailed.length > 0 && <span role="alert" className="text-xs text-rose-600">คัดหน้าไม่ได้ {ocrFailed.length} หน้า: {ocrFailed[0].reason}</span>}
         {restored && <span data-selection-restored className="text-xs text-slate-500">(หน้าที่เลือกไว้ครั้งก่อนของไฟล์นี้ — แก้ได้)</span>}
         <span className="ml-auto flex flex-wrap gap-2">
           <button type="button" className={btn} onClick={onCancel} disabled={busy}>ยกเลิก</button>
@@ -209,6 +213,12 @@ export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onRea
             </button>
           )}
           <button type="button" className={btn} onClick={onReadAll} disabled={busy} title="ระบบหาแผ่นโครงสร้างเองจากทุกหน้า">อ่านทุกหน้า (หาแผ่นโครงสร้างเอง)</button>
+          {onTrackGrid && (
+            <button type="button" disabled={busy || !canProcess(sel)} onClick={() => { rememberSelection(browserStore(), sel); onTrackGrid(sel); }}
+              className="px-2.5 py-1 rounded-md border border-blue-400 bg-blue-50 text-blue-800 text-sm font-medium hover:bg-blue-100 disabled:opacity-40">
+              ตรวจกริดก่อนอ่าน
+            </button>
+          )}
           <button type="button" disabled={busy || !canProcess(sel)} onClick={() => { rememberSelection(browserStore(), sel); onProcess(sel); }}
             className="px-3 py-1 rounded-md bg-blue-600 text-white font-semibold disabled:opacity-40">ประมวลผลหน้าที่เลือก</button>
         </span>

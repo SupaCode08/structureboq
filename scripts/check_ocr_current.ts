@@ -46,7 +46,7 @@ if (path.relative(path.resolve('real_drawings'), out) && !path.relative(path.res
 fs.mkdirSync(out, { recursive: true });
 
 /** one child process per set: the same OCR as the browser, offline, one engine pair per process */
-function ocrSet(set: string): Promise<{ file: string; pages: number; ms: number }> {
+function ocrSet(set: string): Promise<{ file: string; pages: number; ms: number; roi: number }> {
   const dir = path.join('real_drawings', set);
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf-8'));
   const pdf = path.join(dir, manifest.pdf);
@@ -61,11 +61,12 @@ function ocrSet(set: string): Promise<{ file: string; pages: number; ms: number 
       // Paddle stays on as in the app: without it a raster page falls back to tesseract and scores far below what the app reads
       env: { ...process.env, FULL_BOQ: '1' }, shell: process.platform === 'win32', stdio: ['ignore', 'pipe', 'pipe'],
     });
-    let pages = 0, err = '';
-    child.stdout.on('data', d => { pages += (String(d).match(/^p\d+ /gm) || []).length; });
+    let pages = 0, roi = 0, err = '';
+    // roi=NN% on a page line: only the grid area of that page was OCR'd
+    child.stdout.on('data', d => { pages += (String(d).match(/^p\d+ /gm) || []).length; roi += (String(d).match(/ roi=\d+%/g) || []).length; });
     child.stderr.on('data', d => { err += String(d); });
     child.on('error', reject);
-    child.on('close', code => (code === 0 && fs.existsSync(file) ? resolve({ file, pages, ms: Date.now() - t0 }) : reject(new Error(`${set}: OCR exited ${code}\n${err.slice(-400)}`))));
+    child.on('close', code => (code === 0 && fs.existsSync(file) ? resolve({ file, pages, roi, ms: Date.now() - t0 }) : reject(new Error(`${set}: OCR exited ${code}\n${err.slice(-400)}`))));
   });
 }
 
@@ -89,9 +90,9 @@ if (from) {
   const recorded = fs.existsSync(path.join(out, 'ocr_id.txt')) ? fs.readFileSync(path.join(out, 'ocr_id.txt'), 'utf-8').trim() : '';
   if (recorded !== ocrId) { console.error(`--from ${out}: made by other OCR code (${recorded ? recorded.slice(0, 8) : 'no ocr_id.txt'}, now ${ocrId.slice(0, 8)}): read the sets again without --from.`); process.exit(2); }
 }
-const runs = await Promise.all(sets.map(async set => [set, from ? { file: path.join(out, `${set}.json`), pages: 0, ms: 0 } : await ocrSet(set)] as const));
+const runs = await Promise.all(sets.map(async set => [set, from ? { file: path.join(out, `${set}.json`), pages: 0, roi: 0, ms: 0 } : await ocrSet(set)] as const));
 if (!from) fs.writeFileSync(path.join(out, 'ocr_id.txt'), ocrId);
-console.log(`OCR done in ${Math.round((Date.now() - t0) / 1000)} s: ${runs.map(([s, r]) => `${s} ${r.pages} pages`).join(' · ')}`);
+console.log(`OCR done in ${Math.round((Date.now() - t0) / 1000)} s: ${runs.map(([s, r]) => `${s} ${r.pages} pages (grid area only: ${r.roi})`).join(' · ')}`);
 
 const now: Record<string, SetScore> = {};
 for (const [set, r] of runs) {

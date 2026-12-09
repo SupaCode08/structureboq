@@ -10,6 +10,7 @@ import { filterTitleBlockBoilerplate, ocrLabels, vectorTextLines } from './label
 import { glyphWords, withGlyphWords } from './glyphRead';
 import { imageBoxesOnPage, type PdfImage } from './imageBoxes';
 import type { Raster } from './ocr';
+import { findBubbleGrid, gridRoi, keepJob, cropRaster, offsetWords, TITLE_BLOCK_ZONE, type NormBox, type Circle, type HSeg, type VSeg } from './gridRoi';
 
 export interface PdfJsPage {
   getViewport(o: { scale: number }): { width: number; height: number; transform: number[] };
@@ -52,6 +53,9 @@ export interface OcrEnv {
   onProgress?(msg: string): void;
   /** timing only: milliseconds spent in one step of reading this page (no effect on the result) */
   onTime?(step: string, ms: number): void;
+  /** 'auto': OCR only the bubble grid area when one is found. Default 'off' (full page): on house_ready_1
+   *  (2026-12-07) the grid area dropped notes under the plan and a side title strip, and one count went wrong */
+  roi?: 'auto' | 'off';
 }
 
 type Box = { x0: number; y0: number; x1: number; y1: number };
@@ -110,7 +114,21 @@ export async function isVectorTextPage(page: PdfJsPage, OPS: OpsTable, maxLetter
   return extractSmallStrokes(ops.fnArray, ops.argsArray, OPS, page.getViewport({ scale: 1 }).transform, maxLetterPt).small.length >= VECTOR_TEXT_MIN_STROKES;
 }
 
-export async function ocrPdfPage(page: PdfJsPage, pageNo: number, env: OcrEnv, scale = 300 / 72): Promise<PageOcr & { kind: PageKind; smallStrokes: number }> {
+function resolveRoi(
+  roiOpt: OcrEnv['roi'],
+  circles: Circle[],
+  hsegs: HSeg[],
+  vsegs: VSeg[],
+): { roi: { box: NormBox; bubbles: Circle[]; areaFrac: number; reason: string } | null; reason: string } {
+  if (roiOpt !== 'auto') return { roi: null, reason: '' };
+  const { grid, reason } = findBubbleGrid(circles, hsegs, vsegs);
+  if (!grid) return { roi: null, reason };
+  const box = gridRoi(grid);
+  const areaFrac = (box.x1 - box.x0) * (box.y1 - box.y0);
+  return { roi: { box, bubbles: grid.bubbles, areaFrac, reason: `อ่านเฉพาะกรอบกริด (${Math.round(areaFrac * 100)}% ของหน้า)` }, reason: '' };
+}
+
+export async function ocrPdfPage(page: PdfJsPage, pageNo: number, env: OcrEnv, scale = 300 / 72): Promise<PageOcr & { kind: PageKind; smallStrokes: number; roi?: { box: NormBox; areaFrac: number; reason: string } }> {
   const vp = page.getViewport({ scale: 1 });
   const clock = (step: string, t0: number) => env.onTime?.(step, performance.now() - t0);
   let t = performance.now();
@@ -120,6 +138,7 @@ export async function ocrPdfPage(page: PdfJsPage, pageNo: number, env: OcrEnv, s
   let scanLines: { h: [number, number, number][]; v: [number, number, number][] } | undefined;
   let scanCircles: [number, number, number][] | undefined;
   let kind: PageKind = 'blank';
+  let roiResult: { box: NormBox; areaFrac: number; reason: string } | undefined;
   clock('strokes', t);
 
   if (strokes.small.length >= VECTOR_TEXT_MIN_STROKES) {
@@ -136,7 +155,24 @@ export async function ocrPdfPage(page: PdfJsPage, pageNo: number, env: OcrEnv, s
               : rasterize(strokes.small, vp.width, vp.height, scale, 3, false),
           };
       const padPx = 6;
-      const jobs = lines.map(L => ({
+      const geom = pageGeometry(strokes, vp.width, vp.height);
+      const { roi: resolved, reason: roiReason } = resolveRoi(env.roi, geom.circles, geom.hsegs, geom.vsegs);
+      let activeLines = lines;
+      if (resolved) {
+        const hs = lines.map(L => (L.box.y1 - L.box.y0) / vp.height).sort((a, b) => a - b);
+        const medH = hs.length ? hs[Math.floor(hs.length / 2)] : 0;
+        activeLines = lines.filter(L => keepJob(
+          { x0: L.box.x0 / vp.width, y0: L.box.y0 / vp.height, x1: L.box.x1 / vp.width, y1: L.box.y1 / vp.height },
+          resolved.box,
+          resolved.bubbles,
+          TITLE_BLOCK_ZONE,
+          medH,
+        ));
+        roiResult = { box: resolved.box, areaFrac: resolved.areaFrac, reason: resolved.reason };
+      } else {
+        roiResult = { box: { x0: 0, y0: 0, x1: 1, y1: 1 }, areaFrac: 1, reason: roiReason };
+      }
+      const jobs = activeLines.map(L => ({
         box: [
           Math.max(0, Math.floor(L.box.x0 * scale) - padPx),
           Math.max(0, Math.floor(L.box.y0 * scale) - padPx),
@@ -196,8 +232,22 @@ export async function ocrPdfPage(page: PdfJsPage, pageNo: number, env: OcrEnv, s
       const prep = await env.renderPage!(page, scale, false, true);
       clock('render scan', t);
       if (!prep?.raster) return false;
+      const { roi: resolved, reason: roiReason } = resolveRoi(env.roi, prep.circles ?? [], prep.lines?.h ?? [], prep.lines?.v ?? []);
       t = performance.now();
-      let ws = await env.readScan!(prep.raster);
+      let ws: OcrWord[];
+      if (resolved) {
+        roiResult = { box: resolved.box, areaFrac: resolved.areaFrac, reason: resolved.reason };
+        const cr = cropRaster(prep.raster, resolved.box);
+        ws = offsetWords(await env.readScan!(cr), cr.box);
+        const tbInRoi = TITLE_BLOCK_ZONE.x0 >= resolved.box.x0 && TITLE_BLOCK_ZONE.y0 >= resolved.box.y0;
+        if (!tbInRoi) {
+          const tb = cropRaster(prep.raster, TITLE_BLOCK_ZONE);
+          ws.push(...offsetWords(await env.readScan!(tb), tb.box));
+        }
+      } else {
+        roiResult = { box: { x0: 0, y0: 0, x1: 1, y1: 1 }, areaFrac: 1, reason: roiReason };
+        ws = await env.readScan!(prep.raster);
+      }
       clock('paddle', t);
       if (!ws || ws.length < 5) return false;
       if (prep.skew) {
@@ -262,7 +312,7 @@ export async function ocrPdfPage(page: PdfJsPage, pageNo: number, env: OcrEnv, s
   const { rects, hsegs, vsegs, circles } = pageGeometry(strokes, vp.width, vp.height);
   if (kind === 'vector_text' && strokes.imageCount) rects.push(...await imageBoxesOnPage(page, env.OPS, env.imagePixels, ops));
   clock('geometry', t);
-  return { page: pageNo, width: vp.width, height: vp.height, words: dedupeWords(words), rects, hsegs: kind === 'raster' && scanLines ? scanLines.h : hsegs, vsegs: kind === 'raster' && scanLines ? scanLines.v : vsegs, circles: kind === 'raster' && scanCircles ? scanCircles : circles, kind, smallStrokes: strokes.small.length };
+  return { page: pageNo, width: vp.width, height: vp.height, words: dedupeWords(words), rects, hsegs: kind === 'raster' && scanLines ? scanLines.h : hsegs, vsegs: kind === 'raster' && scanLines ? scanLines.v : vsegs, circles: kind === 'raster' && scanCircles ? scanCircles : circles, kind, smallStrokes: strokes.small.length, roi: roiResult };
 }
 
 /**

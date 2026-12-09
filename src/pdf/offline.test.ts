@@ -4,7 +4,7 @@ import { decodeLegacyThai, normalizeThai, looksLegacyThai } from './thaiText.ts'
 import { toPageText } from './pdfText.ts';
 import { parseBoqPages, boqTotalsByVariant, classifyBoqLine } from './boqParser.ts';
 import { parseScheduleLine } from './scheduleParser.ts';
-import { readSheets, isDrawingIndexSheet } from './sheetReader.ts';
+import { readSheets, isDrawingIndexSheet, labelExtent, footingLabelBox } from './sheetReader.ts';
 import { extractSmallStrokes, rasterize } from './vectorText.ts';
 import { parseDxf } from './dxfParser.ts';
 import { ocrPdfPage, parsePageSpec, partitionDrawingPages } from './pdfOcrPipeline.ts';
@@ -404,4 +404,47 @@ test('Tesseract canvas memory: toImage is not called when PaddleOCR succeeds, an
   assert.equal(rFallback.kind, 'raster');
   assert.ok(createdCanvases.length >= 1, 'Must lazily create canvas on Tesseract fallback');
   assert.ok(createdCanvases.every(c => c.width === 0 && c.height === 0), 'Fallback canvas must be zeroed after recognition');
+});
+
+test('Footing plan: a label OCR split in two is boxed whole; columns are boxed on their drawn squares', () => {
+  const span = (text: string, a: number, b: number, yPt: number): OcrWord => ({ text, x0: nx(a), x1: nx(b), y0: ny(yPt - 4), y1: ny(yPt + 4), vertical: false, conf: 92 });
+  const col = (x: number, y: number): [number, number, number, number] => [nx(gx(x) - 5.67), ny(gy(y) - 5.67), nx(gx(x) + 5.67), ny(gy(y) + 5.67)];
+  const rects = [0, 2.7, 5.4].flatMap(x => [0, 3.6, 5.4].map(y => col(x, y)));
+  const lab = (x: number) => [span('C1,F(0.90X0.90X0', gx(x) + 6, gx(x) + 50, gy(0) + 14), span('.30)', gx(x) + 51, gx(x) + 64, gy(0) + 14)];
+  const plan: PageOcr = { page: 28, width: W, height: H, rects, words: [
+    word('1:50', 700, 760), word('2.70', gx(1.35), 200), word('2.70', gx(4.05), 200),
+    word('2.10', 240, gy(1.05), true), word('0.30', 240, gy(2.25), true), word('1.50', 240, gy(3.15), true),
+    ...lab(0), ...lab(2.7), ...lab(5.4),
+  ] };
+  const detail: PageOcr = { page: 38, width: W, height: H, words: [word('F(0.90X0.90X0.30)', 400, 300), word('F(0.90X0.90X0.30)', 400, 400), word('1:20', 450, 305)] };
+  const p = readSheets([plan, detail]).readings.find(r => r.page === 28)!;
+  assert.equal(p.sheet_type, 'footing_plan');
+  const f = p.instances.find(i => i.member_type === 'FOOTING' && i.from_grid === 'A/1')!;
+  assert.deepEqual([f.box_2d![1], f.box_2d![3]], [Math.round(nx(gx(0) + 6) * 1000), Math.round(nx(gx(0) + 64) * 1000)]); // both words
+  const c = p.instances.find(i => i.member_type === 'COLUMN' && i.from_grid === 'A/1')!;
+  assert.equal(c.tag, 'C1');
+  assert.equal(c.box_src, 'shape');
+  assert.deepEqual(c.box_2d, [col(0, 0)[1], col(0, 0)[0], col(0, 0)[3], col(0, 0)[2]].map(v => Math.round(v * 1000)));
+  assert.equal(p.instances.filter(i => i.member_type === 'COLUMN').length, 9); // unnamed squares stay C?
+  assert.ok(p.instances.filter(i => i.tag === 'C?').every(i => i.box_src === 'shape'));
+});
+
+test('labelExtent joins only touching words that close an open bracket', () => {
+  const w = (text: string, x0: number, x1: number, y = 0.5): OcrWord => ({ text, x0, x1, y0: y - 0.005, y1: y + 0.005, vertical: false, conf: 90 });
+  const head = w('C1,F(0.', 0.10, 0.14), tail = w('95x0.95)', 0.141, 0.19), far = w('3.60', 0.25, 0.28), low = w('.30)', 0.141, 0.16, 0.6);
+  const words = [head, tail, far, low];
+  assert.deepEqual([labelExtent(words, tail).x0, labelExtent(words, tail).x1], [0.10, 0.19]);
+  assert.equal(labelExtent(words, head).text, 'C1,F(0.95x0.95)');
+  assert.equal(labelExtent(words, far), far);                 // nothing open: unchanged
+  assert.equal(labelExtent([w('F(0.90', 0.1, 0.14), w('3.60', 0.2, 0.23)], w('F(0.90', 0.1, 0.14)).x1, 0.14); // gap too wide
+});
+
+test('footingLabelBox covers the characters OCR lost from a footing name, on the side they are missing', () => {
+  const w = (text: string): OcrWord => ({ text, x0: 0.5, x1: 0.5 + text.length * 0.002, y0: 0.5, y1: 0.51, vertical: false, conf: 90 });
+  const tail = footingLabelBox(w('C1,F(0.90x0.90x0'), 'F0.90X0.90X0.30');   // ".30)" lost
+  assert.equal(tail.x0, 0.5); assert.ok(Math.abs(tail.x1 - (0.5 + 20 * 0.002)) < 1e-9);
+  const head = footingLabelBox(w('95x0.95)'), 'F0.95X0.95');                 // "F(0." lost
+  assert.ok(Math.abs(head.x0 - (0.5 - 4 * 0.002)) < 1e-9); assert.ok(Math.abs(head.x1 - (0.5 + 8 * 0.002)) < 1e-9);
+  const whole = w('C1,F(0.95x0.95)');
+  assert.equal(footingLabelBox(whole, 'F0.95X0.95'), whole);
 });

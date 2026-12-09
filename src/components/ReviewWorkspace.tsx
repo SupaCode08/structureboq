@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2, XCircle, ChevronLeft, ChevronRight, AlertTriangle,
-  Info, Undo2, Eye, Plus, Trash2, BookOpen, Table2, ListChecks, History, Copy, MapPin, Grid3X3, Ruler, ScanSearch,
+  Info, Undo2, Eye, Plus, Trash2, BookOpen, Table2, ListChecks, History, Copy, MapPin, Grid3X3, Ruler, ScanSearch, PanelRightClose, PanelRightOpen,
 } from 'lucide-react';
 import type { CalculatedQuantity, EvidenceRef, ExtractedMember, FieldSource, MemberType, ReviewDecision } from '../engine/qsEngine';
 import { approvalFor, conflictStatuses, fieldsApprovalCannotCover } from '../engine/qsEngine';
@@ -104,6 +104,7 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
   const [placeMode, setPlaceMode] = useState(false);
   const [viewerPage, setViewerPage] = useState(1);
   const [gridMode, setGridMode] = useState<GridMode>('view');
+  const [inspectorOpen, setInspectorOpen] = useState(true); // closed: the drawing takes the whole width
   const [sectionMember, setSectionMember] = useState<ExtractedMember | undefined>(undefined);
   const levels = useMemo(() => listMemberLevels(members), [members]);
 
@@ -547,15 +548,24 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
             {onUpdatePageGrid && (
               <div className="shrink-0 flex flex-wrap items-center gap-1.5 px-3 py-1.5 bg-white border-b border-slate-200 text-xs">
                 <span className="inline-flex items-center gap-1 font-semibold text-slate-700 mr-1">
-                  <Grid3X3 className="w-3.5 h-3.5 text-amber-500" />
+                  <Grid3X3 className="w-3.5 h-3.5" style={{ color: '#2343C4' }} />
                   ผังกริด น.{viewerPage}
                 </span>
+                <button
+                  type="button"
+                  onClick={() => setInspectorOpen(o => !o)}
+                  aria-pressed={!inspectorOpen}
+                  className="hidden lg:inline-flex order-last ml-auto items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium"
+                >
+                  {inspectorOpen ? <PanelRightClose className="w-3.5 h-3.5" /> : <PanelRightOpen className="w-3.5 h-3.5" />}
+                  {inspectorOpen ? 'ขยายแบบเต็มกว้าง' : 'แสดงแผงรายการ'}
+                </button>
                 {!pageGrids[viewerPage] ? (
                   <>
                     <button
                       type="button"
                       onClick={() => { setGridMode(gridMode === 'crop' ? 'view' : 'crop'); setPlaceMode(false); }}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded font-semibold ${gridMode === 'crop' ? 'bg-cyan-600 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'}`}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded font-semibold ${gridMode === 'crop' ? 'bg-[#1A3399] text-white' : 'bg-[#2343C4] hover:bg-[#1A3399] text-white'}`}
                     >
                       <ScanSearch className="w-3.5 h-3.5" />
                       {gridMode === 'crop' ? 'กำลังลากครอบบับเบิล…' : 'ลากครอบแถวบับเบิล'}
@@ -606,7 +616,7 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                         onClick={() => { setGridMode(m); if (m === 'edit' || m === 'calibrate' || m === 'crop') setPlaceMode(false); }}
                         className={`px-2 py-1 rounded border font-medium ${
                           gridMode === m
-                            ? m === 'calibrate' || m === 'crop' ? 'bg-cyan-600 text-white border-cyan-600' : 'bg-blue-600 text-white border-blue-600'
+                            ? 'bg-[#2343C4] text-white border-[#2343C4]'
                             : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
                         }`}
                       >
@@ -624,10 +634,9 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                         const last = arr[arr.length - 1];
                         const prev = arr[arr.length - 2];
                         const stepPos = last && prev ? Math.min(0.18, Math.max(0.06, last.pos - prev.pos)) : 0.12;
-                        const stepM = last && prev ? Math.max(1, Math.abs(last.offsetM - prev.offsetM)) : 3;
                         const nextPos = Math.min(0.95, Number(((last?.pos ?? 0.5) + stepPos).toFixed(4)));
-                        const nextOffset = Number(((last?.offsetM ?? 0) + stepM).toFixed(2));
-                        const line = { label: axis === 'x' ? nextXLabel() : nextYLabel(), pos: nextPos, offsetM: nextOffset };
+                        // the new bay's length is unknown ("?") until the user enters it, never copied or guessed
+                        const line = { label: axis === 'x' ? nextXLabel() : nextYLabel(), pos: nextPos, offsetM: last?.offsetM ?? 0 };
                         onUpdatePageGrid(viewerPage, axis === 'x' ? { ...g, x: [...g.x, line] } : { ...g, y: [...g.y, line] });
                       };
                       const dropLast = (axis: 'x' | 'y') => {
@@ -637,9 +646,9 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                       const otherPages = Object.keys(pageGrids).map(Number).filter(p => p !== viewerPage).sort((a, b) => a - b);
                       return (
                         <span className="inline-flex flex-wrap items-center gap-1 ml-auto">
-                          <button type="button" onClick={() => addLine('x')} className="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-900 font-medium">+X</button>
+                          <button type="button" onClick={() => addLine('x')} className="px-1.5 py-0.5 rounded border border-[#2343C4]/40 bg-white text-[#2343C4] font-medium">+X</button>
                           <button type="button" onClick={() => dropLast('x')} disabled={g.x.length <= 2} className="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-slate-600 disabled:opacity-40">−X</button>
-                          <button type="button" onClick={() => addLine('y')} className="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-900 font-medium">+Y</button>
+                          <button type="button" onClick={() => addLine('y')} className="px-1.5 py-0.5 rounded border border-[#2343C4]/40 bg-white text-[#2343C4] font-medium">+Y</button>
                           <button type="button" onClick={() => dropLast('y')} disabled={g.y.length <= 2} className="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-slate-600 disabled:opacity-40">−Y</button>
                           {otherPages.length > 0 && (
                             <select
@@ -673,13 +682,13 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                 pageGrids={pageGrids}
                 gridMode={gridMode}
                 onGridChange={onUpdatePageGrid}
-                onBubbleCrop={onUpdatePageGrid ? (page, axis, positions) => {
-                  const next = mergeDetectedGridAxis(pageGrids[page], axis, positions);
+                onBubbleCrop={onUpdatePageGrid ? (page, axis, positions, onDrawnLine) => {
+                  const next = mergeDetectedGridAxis(pageGrids[page], axis, positions, onDrawnLine);
                   onUpdatePageGrid(page, next);
                   if (next.x.length > 0 && next.y.length > 0) setGridMode('view');
                 } : undefined}
-                onGridCalibrated={(page, nextGrid) => {
-                  const updates = applyGridSpansToMembers(members, nextGrid, page);
+                onGridCalibrated={(page, nextGrid, axis) => {
+                  const updates = applyGridSpansToMembers(members, nextGrid, page, axis);
                   if (updates.length > 0) onUpdateMembers(updates);
                 }}
                 onPickPoint={placeMode && gridMode !== 'edit' && gridMode !== 'calibrate' && gridMode !== 'crop' && placeTarget && onAddMember ? (page, pt) => onAddMember(createPlacedMember(placeTarget, page, pt, undefined, readings.find(r => r.page === page), pageGrids[page])) : undefined}
@@ -693,7 +702,7 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
               />
               {/* Floating bottom-left mode hint (never shifts canvas height) */}
               {gridMode === 'crop' && (
-                <div className="pointer-events-none absolute bottom-3 left-3 z-30 max-w-md px-3 py-1.5 rounded-lg bg-slate-900/90 text-white text-xs shadow-lg">
+                <div className="pointer-events-none absolute bottom-3 left-14 z-30 max-w-md px-3 py-1.5 rounded-lg bg-slate-900/90 text-white text-xs shadow-lg">
                   {(() => {
                     const g = pageGrids[viewerPage];
                     if (g?.x.length && !g.y.length) return `ได้แกน X แล้ว (${g.x.length} เส้น) — ลากครอบแถวบับเบิลแกน Y ต่อได้เลย`;
@@ -703,12 +712,12 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                 </div>
               )}
               {gridMode === 'calibrate' && pageGrids[viewerPage] && (
-                <div className="pointer-events-none absolute bottom-3 left-3 z-30 max-w-md px-3 py-1.5 rounded-lg bg-cyan-900/90 text-white text-xs shadow-lg">
-                  คลิกเส้นกริด <b>2 เส้น</b> แกนเดียวกัน แล้วใส่ระยะจริง (ม.) — ทุกช่วงในแกนนั้นจะปรับสเกลตามอัตโนมัติ
+                <div className="pointer-events-none absolute bottom-3 left-14 z-30 max-w-md px-3 py-1.5 rounded-lg bg-[#1B2230]/90 text-white text-xs shadow-lg">
+                  คลิกเส้นนอกสุด <b>2 เส้น</b> แล้วใส่ระยะรวม (ม.) เพื่อตั้งสเกลทั้งแกนก่อน จากนั้นคลิกทีละ 2 เส้นที่ติดกันเพื่อใส่ระยะแต่ละช่วง (แก้เฉพาะช่วงนั้น)
                 </div>
               )}
               {placeMode && placeTarget && (
-                <div className="absolute bottom-3 left-3 z-30 flex items-center gap-2 px-3 py-1.5 rounded-lg bg-orange-600 text-white text-xs shadow-lg">
+                <div className="absolute bottom-3 left-14 z-30 flex items-center gap-2 px-3 py-1.5 rounded-lg bg-orange-600 text-white text-xs shadow-lg">
                   <span>คลิกบนแบบเพื่อวาง <b>{placeTarget.tag}</b> ({TYPE_TH[placeTarget.memberType] || placeTarget.memberType})</span>
                   <button type="button" onClick={() => setPlaceMode(false)} className="px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 font-semibold">เสร็จสิ้น</button>
                 </div>
@@ -717,7 +726,7 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
           </div>
 
           {/* RIGHT PANE (~32%): Independent-scroll Inspector */}
-          <div className="w-full lg:w-[400px] xl:w-[450px] shrink-0 border-t lg:border-t-0 lg:border-l border-slate-200 bg-white overflow-y-auto p-4 space-y-4">
+          <div className={`w-full lg:w-[400px] xl:w-[450px] shrink-0 border-t lg:border-t-0 lg:border-l border-slate-200 bg-white overflow-y-auto p-4 space-y-4 ${inspectorOpen ? '' : 'lg:hidden'}`}>
             {step === 'codes' && (
               <ProjectCodePanel
                 members={members}
