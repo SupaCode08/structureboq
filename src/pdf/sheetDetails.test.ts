@@ -367,3 +367,20 @@ test('detailScaleOnly: a sheet whose every scale is 1:30 or larger is a detail s
   assert.equal(detailScaleOnly([w('0.20', 0.5, 0.5), w('B1', 0.2, 0.5)]), false);
   assert.equal(detailScaleOnly([w('21:20', 0.5, 0.9)]), false);
 });
+
+test('a tie read as "@0.15" with no size takes the set\'s one tie size, flagged inferred; two sizes leave it empty', () => {
+  const beam = (tag: string, x: number, tie: string) => [
+    word('0.20', x, 0.40), word('0.40', x - 0.03, 0.45, 0.02, true), word('2-DB12', x + 0.06, 0.40), word(tie, x + 0.06, 0.47, 0.04), word(tag, x, 0.55),
+  ];
+  const plan = page(2, ['B1', 'B2', 'B3'].flatMap((t, i) => [word(t, 0.3 + i * 0.1, 0.5), word(t, 0.3 + i * 0.1, 0.6)]));
+  const read = (ties: string[]) => readSheets([page(1, ties.flatMap((t, i) => beam(`B${i + 1}`, 0.2 + i * 0.3, t))), plan]).readings.flatMap(r => r.sections);
+  const secs = read(['RB6@0.20', 'RB6@0.10', '@0.15']);
+  const b3 = secs.find(s => s.tag === 'B3')!;
+  assert.equal(secs.find(s => s.tag === 'B1')!.stirrup, 'RB6@0.20');
+  assert.equal(b3.stirrup, 'RB6@0.15');
+  assert.ok(b3.inferred_fields?.includes('stirrup'));
+  assert.ok(!secs.find(s => s.tag === 'B1')!.inferred_fields?.includes('stirrup'));
+  // the set reads two tie sizes: no size is taken
+  const mixed = read(['RB6@0.20', 'RB9@0.10', '@0.15']).find(s => s.tag === 'B3')!;
+  assert.equal(mixed.stirrup ?? null, null);
+});

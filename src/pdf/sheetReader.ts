@@ -12,7 +12,7 @@
  */
 import type { OcrWord, PageOcr } from './types';
 import type { SheetReading, PlanInstance, SectionDef, GridAxisMark, LevelMark } from '../engine/sheetMerge';
-import { barPhrases, gradeBySize, formatBar, resolveGrade, type BarNote, type Grade } from './barNotation';
+import { barPhrases, gradeBySize, formatBar, fmtSpacing, resolveGrade, type BarNote, type Grade } from './barNotation';
 
 /** Ties set at each spacing step of a tie note ("2-RB6@0.10" -> 2); undefined for a single set. */
 const tieSets = (note: BarNote) => (note.kind === 'spacing' && note.legs && note.legs > 1 ? note.legs : undefined);
@@ -1280,6 +1280,7 @@ export interface ReaderResult { readings: SheetReading[]; notes: string[]; vocab
 
 export function readSheets(pages: PageOcr[]): ReaderResult {
   const notes: string[] = [];
+  const tieSpacingOnly = new Map<SectionDef, number>(); // a tie spacing read with no bar size beside it
   const counts = new Map<string, number>();
   const tagSeen = counts; // set-wide tag counts, under a name the page loop's bar `counts` does not shadow
   const bare = new Map<string, number>();
@@ -1816,7 +1817,7 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
           }
         }
         if (stirrup) { sec.stirrup = stirrup; if (stirrupSets) sec.stirrup_sets = stirrupSets; }
-        else if (spacingLegacy) sec.evidence = `${sec.evidence} (ปลอก @${spacingLegacy} — อ่านขนาดเหล็กไม่ได้)`;
+        else if (spacingLegacy) { sec.evidence = `${sec.evidence} (ปลอก @${spacingLegacy} — อ่านขนาดเหล็กไม่ได้)`; tieSpacingOnly.set(sec, spacingLegacy); }
         sec.confidence = sec.width_m && sec.depth_m ? (bars.length ? 0.88 : 0.8) : 0.5;
       } else if (type === 'COLUMN') {
         const all = [...hNums, ...vNums].filter(n => n.v >= 0.15 && n.v <= 0.8).map(n => n.v);
@@ -1824,7 +1825,7 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
         sec.depth_m = writtenSize?.[1] ?? all[1] ?? all[0] ?? null;
         if (barRows.length) sec.main_rebar = barRows[0].join('+');
         if (stirrup) { sec.stirrup = stirrup; if (stirrupSets) sec.stirrup_sets = stirrupSets; }
-        else if (spacingLegacy) sec.evidence = `${sec.evidence} (ปลอก @${spacingLegacy} — อ่านขนาดเหล็กไม่ได้)`;
+        else if (spacingLegacy) { sec.evidence = `${sec.evidence} (ปลอก @${spacingLegacy} — อ่านขนาดเหล็กไม่ได้)`; tieSpacingOnly.set(sec, spacingLegacy); }
         if (!sec.width_m && !sec.main_rebar) {
           const sameCol = (o: OcrWord) => !ownTitles.some(t => /^C/.test(t.parts[0].tag) && Math.abs(cx(t.w) - x) < 0.08 && cy(t.w) > y && cy(t.w) < cy(o));
           const below = (o: OcrWord) => Math.abs(cx(o) - x) < 0.07 && cy(o) > y + 0.01 && cy(o) < y + 0.5 && sameCol(o);
@@ -2168,6 +2169,17 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
         }
       }
     }
+  }
+
+  // A tie whose size OCR lost ("@0.15" alone) takes the one tie size the set's other members of that type are read with — flagged inferred, never as read
+  for (const [sec, s] of tieSpacingOnly) {
+    if (sec.stirrup) continue;
+    const sizes = new Set(readings.flatMap(r => r.sections).filter(o => o.member_type === sec.member_type && o.stirrup && !o.inferred_fields?.includes('stirrup')).map(o => o.stirrup!.split('@')[0]));
+    if (sizes.size !== 1) continue;
+    const bar = [...sizes][0];
+    sec.stirrup = `${bar}@${fmtSpacing(s)}`;
+    sec.inferred_fields = [...(sec.inferred_fields || []), 'stirrup'];
+    sec.evidence = `${sec.evidence} (ขนาดปลอก ${bar} ตามปลอก${sec.member_type === 'COLUMN' ? 'เสา' : 'คาน'}อื่นในชุดแบบ — ระยะ @${s} อ่านจากแบบ)`;
   }
 
   // Resolve unidentified columns (C?) from grid correspondence or project-wide column tags

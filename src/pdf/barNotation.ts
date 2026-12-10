@@ -42,6 +42,10 @@ function norm(t: string) {
     .replace(/[\u4E00-\u9FFF]+/g, '')
     .replace(/[—–~_]/g, '-')
     .replace(/\s+/g, '')
+    // OCR noise around a spacing: unit with no "@" before it ("RB6MM.0.25"), decimal comma ("@0,25"), a stray bracket after it
+    .replace(/((?:RB|DB|SR|SD|[ØøΦφ∅])-?\d{1,2})(?:มม|MM)\.?(?=0?\.\d{2,3}$)/, '$1@')
+    .replace(/(?<=@\d*),(?=\d)/g, '.')
+    .replace(/[[(]+$/, '')
     // Thai beam rebar positions & modifiers: (บน), (ล่าง), (พิเศษ), (ริม), (กลาง), (คอม้า), (รัดรอบ)
     .replace(/\(?(เสริมพิเศษ|พิเศษ|บนสุด|บน|ล่าง|คอม้า|รัดรอบ|เหล็กข้าง|ริม|กลาง|TOP|BOT|BOTTOM|EXTRA)\)?/gi, '')
     // Thai two-way mesh indicators: (ตะแกรง 2 ทาง), (สองทาง), #
@@ -56,7 +60,7 @@ function norm(t: string) {
     .replace(/(ซม|CM)\.?/gi, '§')
     .replace(/(ม\.|M\.|M\b)/gi, '')
     .replace(/§/g, 'CM')
-    .replace(/(?<=\d)(AA?[1-9L]?|HH|HN|H%|H[1-4]?|3%|3A|A2|A8|(?<![01])2%|N|%+[AN]?)\.?H?(?=@|$)/g, '')
+    .replace(/(?<=\d)(AA?[1-9L]?|HH|HN|NN|NH|H%|H[1-4]?|3%|3A|A2|A8|(?<![01])2%|N|%+[AN]?)\.?H?(?=@|$)/g, '')
     // Thai stirrup prefixes: ป., ปล., ปลอก, 2-ปล., etc.
     .replace(/^([1-4])-?(?:ปลอก|ปล|ป)\.?-?/i, '$1-')
     .replace(/^(ปลอก|ปล|ป)\.?-?/i, '')
@@ -84,7 +88,8 @@ function parseStrict(text: string): BarNote | null {
   let m: RegExpMatchArray | null;
 
   const legs = t.match(new RegExp(`^([1-4])-?(?=${GRADE}|${SIGN})`));
-  const JUNK = '[H%.\\s]{0,3}';
+  // the "มม." between size and "@" as OCR reads it: "HH." "NN." "NH." "H%." "HH,"
+  const JUNK = '[HN%.,\\s]{0,3}';
   const body = legs ? t.slice(legs[0].length) : t;
   // Two-zone stirrup notation: e.g. "RB6@0.10/0.20", "2-RB6@0.10/@0.20", "RB6@10/20CM"
   const m2z = body.match(new RegExp(`^(?:${GRADE}|${SIGN})?-?(\\d{1,2})${JUNK}@(\\d*\\.?\\d+)(CM)?\\/@?(\\d*\\.?\\d+)(CM)?$`));
@@ -249,10 +254,12 @@ export function resolveGrade(g: Grade, dia: number, set?: Map<number, 'RB' | 'DB
   return g ?? set?.get(dia) ?? set?.get(0) ?? (dia < 12 ? 'RB' : 'DB');
 }
 
+/** a spacing as drawings write it: 0.15, 0.125 */
+export const fmtSpacing = (s: number) => s.toFixed(Math.abs(s * 100 - Math.round(s * 100)) > 1e-6 ? 3 : 2);
+
 export function formatBar(n: BarNote, set?: Map<number, 'RB' | 'DB'>): string {
   const g = resolveGrade(n.grade, n.dia, set);
   if (n.kind === 'count') return `${n.n}-${g}${n.dia}`;
   if (n.kind === 'mesh') return `${n.a}+${n.b}-${g}${n.dia}`;
-  const fmtS = (s: number) => s.toFixed(Math.abs(s * 100 - Math.round(s * 100)) > 1e-6 ? 3 : 2);
-  return n.s2 ? `${g}${n.dia}@${fmtS(n.s)}/${fmtS(n.s2)}` : `${g}${n.dia}@${fmtS(n.s)}`;
+  return n.s2 ? `${g}${n.dia}@${fmtSpacing(n.s)}/${fmtSpacing(n.s2)}` : `${g}${n.dia}@${fmtSpacing(n.s)}`;
 }

@@ -237,3 +237,21 @@ test('two-zone stirrups: "RB6@0.10/0.20", "2-RB6@0.10/@0.20", "RB6@10/20ซม."
   const n3 = parseBarNote('ป.RB6@10/20ซม.');
   assert.deepEqual(n3, { kind: 'spacing', grade: 'RB', dia: 6, s: 0.1, s2: 0.2 });
 });
+
+test('spacing: OCR noise around the spacing is read through', () => {
+  const read = (s: string) => { const n = parseBarNote(s); return n && formatBar(n); };
+  // "มม." between size and "@" read as NN. / NH. / HH,
+  assert.equal(read('06NN.@0.15'), 'RB6@0.15');
+  assert.equal(read('6NH.@0.20'), 'RB6@0.20');
+  assert.equal(read('012NN.@0.175'), 'DB12@0.175');
+  assert.equal(read('09HH,@0.25'), 'RB9@0.25');
+  // decimal comma, "@" lost after the unit, stray bracket after the spacing
+  assert.equal(read('Ø12@0,20'), 'DB12@0.20');
+  assert.equal(read('RB6mm.0.25'), 'RB6@0.25');
+  assert.equal(read('9@0.20['), 'RB9@0.20');
+  assert.equal(read('RB9@0.20('), 'RB9@0.20');
+  // still not bar text
+  assert.equal(read('@0.25'), null);
+  assert.equal(read('1:100'), null);
+  assert.equal(read('RB6mm.'), null);
+});
