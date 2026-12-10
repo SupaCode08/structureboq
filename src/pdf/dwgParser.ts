@@ -22,15 +22,15 @@ async function getLibreDwg(wasmDir?: string): Promise<LibreDwgEx> {
 }
 
 /** Synthesize minimal ASCII DXF from a converted DwgDatabase when dwg_write_dxf returns null. */
-function dbToMinimalDxf(db: any): string {
-  const out: string[] = ['0', 'SECTION', '2', 'HEADER', '9', '$INSUNITS', '70', String(db?.header?.INSUNITS ?? 6), '0', 'ENDSEC', '0', 'SECTION', '2', 'ENTITIES'];
+export function dbToMinimalDxf(db: any): string {
+  const out: string[] = ['0', 'SECTION', '2', 'HEADER', '9', '$INSUNITS', '70', String(db?.header?.INSUNITS ?? 0), '0', 'ENDSEC', '0', 'SECTION', '2', 'ENTITIES'];
   for (const e of db?.entities || []) {
     const layer = String(e.layer || '0');
     if (e.type === 'LINE' && e.startPoint && e.endPoint) {
       out.push('0', 'LINE', '8', layer, '10', String(e.startPoint.x), '20', String(e.startPoint.y), '11', String(e.endPoint.x), '21', String(e.endPoint.y));
     } else if ((e.type === 'LWPOLYLINE' || e.type === 'POLYLINE') && Array.isArray(e.vertices)) {
       out.push('0', 'LWPOLYLINE', '8', layer, '70', e.closed ? '1' : '0');
-      for (const v of e.vertices) out.push('10', String(v.x ?? 0), '20', String(v.y ?? 0));
+      for (const v of e.vertices) out.push('10', String(v.x ?? 0), '20', String(v.y ?? 0), ...(v.bulge ? ['42', String(v.bulge)] : []));
     } else if (e.type === 'CIRCLE' && e.center) {
       out.push('0', 'CIRCLE', '8', layer, '10', String(e.center.x), '20', String(e.center.y), '40', String(e.radius ?? 0));
     } else if ((e.type === 'TEXT' || e.type === 'MTEXT') && (e.text || e.contents)) {

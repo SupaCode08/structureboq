@@ -635,3 +635,18 @@ test('Round 18b: footing steel the drawing did not settle is flagged, and a cove
   assert.match(String(rows.find(r => r[1] === 'F1')![col]), /กลุ่มเดียว/);
   assert.equal(rows.find(r => r[1] === 'F2')![col] ?? '', '');
 });
+
+test('Excel export keeps an assumed pile length marked as assumed (audit sheet and review log)', async () => {
+  const XLSX = await import('xlsx');
+  const { buildBoqWorkbook } = await import('../export/excelWorkbook.ts');
+  const { computeProject } = await import('./qsEngine.ts');
+  const f: ExtractedMember = { tag: 'F1', memberType: 'FOOTING', width: 1, depth: 1, length: 0.5, count: 1, unit: 'm', pileCount: 4, bottomRebar: 'DB12@0.15m' };
+  const wb = buildBoqWorkbook(computeProject([f], 'T', DEFAULT_MATERIAL_SPECS));
+  for (const name of wb.SheetNames.filter(n => /Audit|log|ตรวจ/i.test(n))) {
+    const rows = XLSX.utils.sheet_to_json<any[]>(wb.Sheets[name], { header: 1 });
+    const row = rows.find(r => r.includes('F1'));
+    if (row) assert.ok(row.some(c => typeof c === 'string' && /ความยาวเสาเข็ม.*ค่าสมมติ 6\.00/.test(c)), `${name}: the F1 row says the pile length is assumed`);
+  }
+  const audit = XLSX.utils.sheet_to_json<any[]>(wb.Sheets['3. ตรวจสอบข้อยกเว้น Audit'], { header: 1 });
+  assert.ok(audit.some(r => r.includes('F1')), 'F1 is listed as an exception, not released');
+});

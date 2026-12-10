@@ -1102,3 +1102,19 @@ test('Factor F: estimate from percentages, table value overrides it', () => {
   assert.equal(computeFactorFMultiplier({ ...DEFAULT_FACTOR_F_PARAMS, manualF: 1.2763 }), 1.2763);
   assert.equal(computeFactorFMultiplier({ ...DEFAULT_FACTOR_F_PARAMS, manualF: 0 }), 1.284);
 });
+
+test('Pile length the drawing does not give is ASSUMED 6 m: flagged on the pile field and held for review', () => {
+  const f: ExtractedMember = { tag: 'F1', memberType: 'FOOTING', width: 1.0, depth: 1.0, length: 0.5, count: 2, unit: 'm', pileCount: 4, bottomRebar: 'DB12@0.15m' };
+  const res = calculateMember(f, 1);
+  assert.equal(res.pilesNos, 8);
+  assert.equal(res.pileLengthM, 6.0, 'estimate kept so the cost is not silently 0');
+  const flag = res.flags?.find(x => x.code === 'PILE_LENGTH_ASSUMED');
+  assert.ok(flag, 'the assumed pile length must be flagged');
+  assert.equal(flag!.severity, 'warn');
+  assert.equal(flag!.field, 'pileLength');
+  assert.match(flag!.message, /6\.00/);
+  assert.equal(res.status, 'NEEDS_REVIEW', 'an assumed pile length never auto-releases');
+  // read from the spec: no flag
+  const read = calculateMember({ ...f, pileSize: '0.15x0.15x6.00' }, 1);
+  assert.ok(!read.flags?.some(x => x.code === 'PILE_LENGTH_ASSUMED'));
+});
