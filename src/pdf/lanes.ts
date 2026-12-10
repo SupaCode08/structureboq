@@ -20,6 +20,16 @@ export function laneCount(cores: number | undefined, deviceMemoryGB: number | un
   return Math.max(1, Math.min(2, Math.floor((cores || 4) / 4)));
 }
 
+/** Pages sorted at once: each renders a sheet and holds an OCR worker, so three only where two OCR lanes fit. */
+export function classifyLanes(cores: number | undefined, deviceMemoryGB: number | undefined): number {
+  return laneCount(cores, deviceMemoryGB) > 1 ? 3 : 1;
+}
+
+/** WASM threads per Paddle worker: two workers share the cores and one core stays free for the page, so the UI never stalls. */
+export function paddleThreads(cores: number | undefined): number {
+  return Math.max(1, Math.min(4, Math.floor(((cores || 2) - 1) / 2)));
+}
+
 /** Runs the given jobs one at a time even when started together (a scan page's GPU read must not overlap another's). */
 export function serialize() {
   let tail: Promise<unknown> = Promise.resolve();

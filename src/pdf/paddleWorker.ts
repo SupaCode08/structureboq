@@ -1,8 +1,9 @@
 /** PaddleOCR off the page's main thread: { id, raster, urls, pass, preferGpu } in, { id, words | error, stats, provider } out. */
 import * as ort from 'onnxruntime-web';
 import { loadPaddle, paddleWords, paddleWordsFromBoxes, newPaddleStats, disposePaddle, type Paddle } from './paddleOcr';
+import { paddleThreads } from './lanes';
 
-ort.env.wasm.numThreads = (typeof crossOriginIsolated !== 'undefined' && crossOriginIsolated) ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
+ort.env.wasm.numThreads = (typeof crossOriginIsolated !== 'undefined' && crossOriginIsolated) ? paddleThreads(navigator.hardwareConcurrency) : 1;
 
 interface EngineInstance {
   paddle: Paddle;
@@ -45,7 +46,7 @@ async function createEngine(urls: { det: string; rec: string; dict: string }, pr
 }
 
 self.onmessage = async (e: MessageEvent) => {
-  const { id, raster, jobs, urls, pass = 'both', preferGpu = true, command, mode = 'paddle' } = e.data || {};
+  const { id, raster, jobs, urls, pass = 'both', preferGpu = true, command, mode = 'paddle', page } = e.data || {};
 
   if (!id) return;
 
@@ -73,7 +74,7 @@ self.onmessage = async (e: MessageEvent) => {
     const t1 = performance.now();
     const stats = newPaddleStats();
     if (Array.isArray(jobs)) {
-      const { words, lines } = await paddleWordsFromBoxes(p, raster, jobs, stats, isThai ? Infinity : 14);
+      const { words, lines } = await paddleWordsFromBoxes(p, raster, jobs, stats, isThai ? Infinity : 14, page);
       self.postMessage({
         id,
         status: 'success',

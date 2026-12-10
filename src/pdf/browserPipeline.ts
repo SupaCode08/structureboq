@@ -26,7 +26,8 @@ import { titleBlockStrokes, titleBlockVerdict, sheetCodeVerdict, rightColumnRule
 import { vectorTextLines, mergeVectorOcr, filterTitleBlockBoilerplate } from './labelOcr';
 import { imageBoxesOnPage, imageGray } from './imageBoxes';
 import type { OcrWord, PageOcr, PageText } from './types';
-import { laneCount, mapLanes, raceAbort, serialize } from './lanes';
+import { classifyLanes, laneCount, mapLanes, raceAbort, serialize } from './lanes';
+import { packCrops } from './paddleOcr';
 import { cachedRead, cacheWrite, indexedDbStore, pageCacheKey, type CachedOcr, type PageCacheStore } from './pageCache';
 import { OCR_ID } from './ocrIdentity';
 import { timingSummary, type PageTiming } from './pdfText';
@@ -516,7 +517,7 @@ export async function classifyPages(
   const n = pages.length;
   const fingerprint = (doc as any).fingerprints?.[0];
   return raceAbort(
-    mapLanes(pages, 3, async (p, _index, lane) => {
+    mapLanes(pages, classifyLanes(navigator.hardwareConcurrency, (navigator as any).deviceMemory), async (p, _index, lane) => {
       if (abortSignal?.aborted) {
         const err = new Error('Classification aborted by user');
         err.name = 'AbortError';
@@ -527,7 +528,9 @@ export async function classifyPages(
       let ms = 0;
       if (!cls) {
         const t0 = performance.now();
-        cls = await fastClassifySheet(await doc.getPage(p), () => sortOcrWorker(lane), p, pageCount, await textOf(p), lane);
+        const pg = await doc.getPage(p);
+        // pdf.js keeps a page's operators and decoded images until cleanup: without it a scanned set stays in memory whole
+        try { cls = await fastClassifySheet(pg, () => sortOcrWorker(lane), p, pageCount, await textOf(p), lane); } finally { pg.cleanup(); }
         ms = performance.now() - t0;
         if (abortSignal?.aborted) {
           const err = new Error('Classification aborted by user');
@@ -779,7 +782,11 @@ function readBandNow(
     w.addEventListener('message', onMessage);
     w.addEventListener('error', onError, { once: true });
     const urls = mode === 'thai' ? { det: '', rec: thaiRecUrl, dict: thaiDictUrl } : { det: detUrl, rec: recUrl, dict: dictUrl };
-    w.postMessage({ id, raster, jobs, urls, pass, preferGpu, mode });
+    if (jobs) {
+      // only the line crops travel to the worker, moved (not copied): a whole 300 dpi sheet would be cloned per read
+      const { packed, boxes } = packCrops(raster, jobs.map(j => j.box));
+      w.postMessage({ id, raster: packed, jobs, urls, pass, preferGpu, mode, page: { boxes, width: raster.width, height: raster.height } }, [packed.data.buffer]);
+    } else w.postMessage({ id, raster, jobs, urls, pass, preferGpu, mode });
   });
 }
 
@@ -857,13 +864,10 @@ export async function warmOcrEngines(doc: PdfDoc, pages: number[], abortSignal?:
     if (!(await isVectorTextPage(page as any, pdfjs.OPS as any))) return;
     if (abortSignal?.aborted) return;
     const white: Raster = { data: new Uint8Array(32 * 32).fill(255), width: 32, height: 32 };
-    const paddle = (async () => {
-      if (await checkWebGpuAvailability()) {
-        if (abortSignal?.aborted) return;
-        await readBand(0, white, 'flat', undefined, true, abortSignal);
-      }
-    })();
-    const thai = readBand(1, white, 'flat', undefined, false, abortSignal, [{ box: [0, 0, 32, 32], turned: false }], 'thai').catch(() => {});
+    const gpu = await checkWebGpuAvailability();
+    const paddle = gpu && !abortSignal?.aborted ? readBand(0, white, 'flat', undefined, true, abortSignal) : Promise.resolve();
+    // the worker the run reads Thai lines on: 1 beside the GPU worker, else worker 0 (a second WASM worker would hold its models unused)
+    const thai = readBand(gpu ? 1 : 0, white, 'flat', undefined, false, abortSignal, [{ box: [0, 0, 32, 32], turned: false }], 'thai').catch(() => {});
     await Promise.all([paddle, thai]);
   } catch {}
 }
@@ -1062,6 +1066,7 @@ export async function extractInBrowser(
       processLog.push({ page: p, step: 'stroke-scan' });
       const ops = await pg.getOperatorList();
       if (extractSmallStrokes(ops.fnArray, ops.argsArray, pdfjs.OPS as any, pg.getViewport({ scale: 1 }).transform).small.length >= 200) strokeLettered.add(p);
+      pg.cleanup();
     }
     const { ocrCandidates: candidates } = partitionDrawingPages(doc.numPages, textPages, strokeLettered, boqPages, requested);
     // pages of these exact bytes already read by this exact reading code come from the cache, not OCR again
@@ -1186,6 +1191,7 @@ export async function extractInBrowser(
           // stored as OCR gave it, before the text-layer words are added below
           if (!opts.roiPages?.includes(p)) await cacheWrite(store(), pageCacheKey(opts.fileSha, p, OCR_ID), r);
         }
+        page.cleanup();
         heap();
         const note = rec(how, paddleDetail.length ? ` || paddle ${paddleDetail.join(' ; ')}` : '');
         if (textPages.has(p)) r.words.push(...await textWords(p));
