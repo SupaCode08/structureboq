@@ -72,6 +72,17 @@ test('grid labels come from the bubbles, not the drawing order (A at the bottom)
   // a single read could be a stray digit on a scan: nothing is guessed from it
   assert.equal(bubbleLabels(page(t => t === 'A'), ys, xs, false), undefined);
   assert.equal(bubbleLabels({ ...all, circles: [] }, ys, xs, false), undefined);
+  // every bubble read but one misread ("3" as "8", "C" as "G"): the other reads outvote it
+  const misread = (from: string, to: string): PageOcr => ({ ...all, words: all.words.map(w => (w.text === from ? { ...w, text: to } : w)) });
+  assert.deepEqual(bubbleLabels(misread('3', '8'), xs, ys, true), ['1', '2', '3']);
+  assert.deepEqual(bubbleLabels(misread('C', 'G'), ys, xs, false), ['D', 'C', 'B', 'A']);
+  // two of four off the sequence (a 2A line, or two misreads): no sequence outvotes them, names stay as read
+  const twice: PageOcr = { ...all, words: all.words.map(w => (w.text === 'C' ? { ...w, text: 'G' } : w.text === 'B' ? { ...w, text: 'K' } : w)) };
+  assert.deepEqual(bubbleLabels(twice, ys, xs, false), ['D', 'G', 'K', 'A']);
+  // Thai row letters (ฉ at the top down to ก): ค and ข missed, filled in Thai order (ฃ ฅ ฆ skipped)
+  const thai = ['ง', 'ค', 'ข', 'ก'].map((t, i) => mark(0.15, ys[i], t));
+  const tp: PageOcr = { ...all, words: thai.filter(m => m.w.text === 'ง' || m.w.text === 'ก').map(m => m.w), circles: thai.map(m => m.c) };
+  assert.deepEqual(bubbleLabels(tp, ys, xs, false), ['ง', 'ค', 'ข', 'ก']);
 });
 
 /** blank binary raster (255 = paper) with helpers to draw ink */

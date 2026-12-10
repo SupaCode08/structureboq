@@ -9,7 +9,12 @@
 import type { ConflictField, ExtractedMember, MemberType, EvidenceRef, FieldSource } from './qsEngine';
 import { reconcile, recordReconciled, type Reconciled } from './sourceConflicts.ts';
 
-export interface GridAxisMark { label: string; offset_m: number }
+export interface GridAxisMark {
+  label: string;
+  offset_m: number;
+  /** where the line is drawn on the page, normalized 0..1 (x for vertical lines, y for horizontal) */
+  pos?: number;
+}
 
 export interface PlanInstance {
   tag: string;
@@ -77,6 +82,8 @@ export interface SheetReading {
   sheet_type: string;
   level?: string;
   grid?: { x?: GridAxisMark[]; y?: GridAxisMark[] };
+  /** one grid per plan when a sheet holds several plans (matched to instances by plan_title) */
+  plan_grids?: { title: string; x?: GridAxisMark[]; y?: GridAxisMark[] }[];
   instances: PlanInstance[];
   sections: SectionDef[];
   levels?: LevelMark[];
@@ -220,7 +227,8 @@ export function mergeSheetReadings(
     return titles.map(t => {
       const instances = sh.instances.filter(i => (i.plan_title || '') === t);
       const sheet_type = sh.sheet_type === 'footing_plan' && !instances.some(i => i.member_type === 'FOOTING') ? 'framing_plan' as const : sh.sheet_type;
-      return { ...sh, sheet_type, sheet_title: t || sh.sheet_title, instances };
+      const own = sh.plan_grids?.find(g => g.title === t);
+      return { ...sh, sheet_type, sheet_title: t || sh.sheet_title, instances, grid: own ? { x: own.x, y: own.y } : sh.grid };
     });
   };
   sheets = sheets.flatMap(sh => (sh.sheet_type === 'footing_plan' || sh.sheet_type === 'framing_plan' ? splitPlans(sh) : [sh]));
@@ -639,7 +647,11 @@ export function mergeSheetReadings(
   const bayOf = (m: ExtractedMember) => (m.gridLocation || '').replace(/ \(แผ่น \d+\/\d+\)$/, '');
   const slabRects = members.filter(m => m.memberType === 'SLAB').map(m => {
     const [from, to] = bayOf(m).split('–');
-    const sh = sheets.find(x => x.page === m.provenance?.evidence[0]?.page && x.grid);
+    const ev = m.provenance?.evidence[0];
+    const onPage = sheets.filter(x => x.page === ev?.page && x.grid);
+    // several plans on one page: the plan whose instance this member came from has its own grid
+    const key = ev?.bboxNorm?.join();
+    const sh = (key && onPage.find(x => x.instances.some(i => boxToNorm(i.box_2d)?.join() === key))) || onPage[0];
     const a = sh && gridPoint(sh, from), b = sh && gridPoint(sh, to);
     return a && b ? { m, x0: Math.min(a.x, b.x), x1: Math.max(a.x, b.x), y0: Math.min(a.y, b.y), y1: Math.max(a.y, b.y) } : null;
   }).filter(Boolean) as { m: ExtractedMember; x0: number; x1: number; y0: number; y1: number }[];

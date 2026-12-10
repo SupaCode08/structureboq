@@ -15,7 +15,7 @@ import { toPageText, pageTextToOcr, readTextLayers, type ProcessLog } from './pd
 import { parseBoqPages, boqTotalsByVariant } from './boqParser';
 import { scheduleMembersFromPage } from './scheduleParser';
 import { isVectorTextPage, ocrPdfPage, sheetId, parsePageSpec, partitionDrawingPages, type PdfJsPage } from './pdfOcrPipeline';
-import { findBubbleGrid, cropRaster, type Circle } from './gridRoi';
+import { findBubbleGrid, cropRaster, beyond, type Circle } from './gridRoi';
 export { parsePageSpec, partitionDrawingPages };
 import { readSheets } from './sheetReader';
 import { reconcileScheduleRows } from '../engine/sourceConflicts';
@@ -1288,7 +1288,7 @@ export async function extractInBrowser(
 
 /**
  * Phase 3 & 4: detect bubble grid on one page without full-page OCR, and read bubble labels
- * with Tesseract eng (PSM 7, whitelist A-Z0-9, <=3 chars).
+ * with Tesseract tha+eng (PSM 7, whitelist A-Z0-9 and Thai consonants for ก ข ค rows, <=3 chars).
  */
 export async function detectPageGridInBrowser(
   doc: PdfDoc,
@@ -1334,11 +1334,11 @@ export async function detectPageGridInBrowser(
   const yLabels = grid.y.map(() => '');
   if (grid.bubbles.length) {
     const T = await import('tesseract.js');
-    const w = await T.createWorker('eng', 1, tessFiles());
+    const w = await T.createWorker('tha+eng', 1, tessFiles());
     try {
       await w.setParameters({
         tessedit_pageseg_mode: '7' as any,
-        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
+        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789กขคงจฉชซฌญฎฏฐฑฒณดตถทธนบปผฝพฟภมยรลวศษสหฬอฮ',
       });
       const readBubble = async (b: Circle): Promise<string> => {
         const [cx, cy, d] = b;
@@ -1369,16 +1369,17 @@ export async function detectPageGridInBrowser(
         }
         ctx.putImageData(imgData, 0, 0);
         const res = await w.recognize(c);
-        const txt = (res.data.text || '').trim().replace(/[^A-Z0-9]/gi, '').toUpperCase();
+        const txt = (res.data.text || '').trim().replace(/[^A-Z0-9ก-ฮ]/gi, '').toUpperCase();
         return txt.length >= 1 && txt.length <= 3 ? txt : '';
       };
 
-      for (let i = 0; i < grid.x.length; i++) {
-        const b = grid.bubbles.find(bb => Math.abs(bb[0] - grid!.x[i]) <= bb[2] * 0.35);
+      const g = grid;
+      for (let i = 0; i < g.x.length; i++) {
+        const b = g.bubbles.find(bb => Math.abs(bb[0] - g.x[i]) <= bb[2] * 0.35 && beyond(bb[1], g.y, bb[2]));
         if (b) xLabels[i] = await readBubble(b);
       }
-      for (let i = 0; i < grid.y.length; i++) {
-        const b = grid.bubbles.find(bb => Math.abs(bb[1] - grid!.y[i]) <= bb[2] * 0.35);
+      for (let i = 0; i < g.y.length; i++) {
+        const b = g.bubbles.find(bb => Math.abs(bb[1] - g.y[i]) <= bb[2] * 0.35 && beyond(bb[0], g.x, bb[2]));
         if (b) yLabels[i] = await readBubble(b);
       }
     } finally {

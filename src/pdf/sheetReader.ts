@@ -355,6 +355,8 @@ function findChains(words: OcrWord[], axis: 'x' | 'y', pagePt: number, den?: num
 }
 
 const LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+/** Thai grid letters in drawing order (obsolete ฃ ฅ and rarely used ฆ are skipped) */
+const THAI_LETTERS = 'กขคงจฉชซฌญฎฏฐฑฒณดตถทธนบปผฝพฟภมยรลวศษสหฬอฮ';
 
 /**
  * Grid labels read from the bubbles at the ends of the grid lines (`vertical`: the lines are the xs).
@@ -374,24 +376,27 @@ export function bubbleLabels(p: PageOcr, lines: number[], cross: number[], verti
       bubbled = true;
       if (d >= bestD) continue;
       const r = c[2] / 2, ry = (r * p.width) / p.height;
-      const inside = p.words.filter(w => Math.abs(cx(w) - c[0]) < r && Math.abs(cy(w) - c[1]) < ry && /^[0-9A-Z]{1,2}$/.test(clean(w.text)));
+      const inside = p.words.filter(w => Math.abs(cx(w) - c[0]) < r && Math.abs(cy(w) - c[1]) < ry && /^([0-9A-Z]{1,2}|[ก-ฮ])$/.test(clean(w.text)));
       if (inside.length === 1) { t = clean(inside[0].text); bestD = d; }
     }
     return { t, bubbled };
   });
-  if (read.every(r => r.t)) return read.map(r => r.t!);
+  // every bubble read but not in sequence ("2A" names, or a misread no sequence outvotes): as read
+  const asRead = read.every(r => r.t) ? read.map(r => r.t!) : undefined;
   const order = read.map((r, i) => ({ ...r, i })).filter(r => r.bubbled); // the lines the bubble sequence runs over
   const known = order.map((r, k) => ({ t: r.t, k })).filter(r => r.t) as { t: string; k: number }[];
-  if (known.length < 2) return undefined; // one read on a scan can be a stray digit: never build a whole axis from it
-  const num = known.every(r => /^\d+$/.test(r.t));
-  const idx = (t: string) => (num ? Number(t) : LETTERS.indexOf(t));
-  if (known.some(r => idx(r.t) < 0)) return undefined;
-  const ok = (v: number) => v >= (num ? 1 : 0) && v < (num ? 100 : LETTERS.length);
-  const fits = [1, -1]
-    .map(s => order.map((_, k) => idx(known[0].t) + s * (k - known[0].k)))
-    .filter(seq => seq.every(ok) && known.every(r => seq[r.k] === idx(r.t)));
-  if (fits.length !== 1) return undefined;
-  const name = new Map(order.map((r, k) => [r.i, num ? String(fits[0][k]) : LETTERS[fits[0][k]]]));
+  if (known.length < 2) return asRead; // one read on a scan can be a stray digit: never build a whole axis from it
+  // a misread bubble ("3" read as "8") among 3 or more reads is outvoted by the rest, which fix its name
+  const slack = known.length >= 3 ? 1 : 0;
+  const num = known.filter(r => /^\d+$/.test(r.t)).length >= known.length - slack;
+  const abc = known.filter(r => THAI_LETTERS.includes(r.t)).length >= known.length - slack ? THAI_LETTERS : LETTERS;
+  const idx = (t: string) => (num ? Number(t) : abc.indexOf(t));
+  const ok = (v: number) => v >= (num ? 1 : 0) && v < (num ? 100 : abc.length);
+  const seqs = known.filter(a => idx(a.t) >= 0).flatMap(a => [1, -1].map(s => order.map((_, k) => idx(a.t) + s * (k - a.k))))
+    .filter(seq => seq.every(ok) && known.filter(r => seq[r.k] !== idx(r.t)).length <= slack);
+  const fits = [...new Map(seqs.map(q => [q.join(), q])).values()];
+  if (fits.length !== 1) return asRead;
+  const name = new Map(order.map((r, k) => [r.i, num ? String(fits[0][k]) : abc[fits[0][k]]]));
   return lines.map((_, i) => {
     if (name.has(i)) return name.get(i)!;
     const ref = order.filter(r => r.i < i).pop() ?? order.find(r => r.i > i)!;
@@ -410,6 +415,8 @@ interface Plan {
   outlined?: boolean;
   /** grid labels read from the bubbles (single-row plans: the row's letter) */
   yLabels?: string[];
+  /** the y axis was taken from the plan drawn beside this one (no row dimensions of its own) */
+  yShared?: boolean;
   xLabels?: string[];
 }
 
@@ -585,6 +592,34 @@ function gapCrossed(p: PageOcr, lo: number, hi: number, span0: number, span1: nu
 }
 
 /**
+ * Where each grid line of a plan is drawn on the sheet (undefined: none found). A dimension-chain grid places its
+ * lines from where the dimension texts sit, which is seldom exactly mid-bay: right for lengths, a little beside the
+ * drawn line. The drawn gridline is the line within 0.25 m that crosses the plan and runs on past its outer lines
+ * (out to the bubbles); walls and beam edges beside it stop at the building. Used only to place the line on the
+ * page and find its bubble: lengths and offsets stay as the dimensions give them.
+ */
+function drawnPlace(p: PageOcr, pl: Plan): { x: (number | undefined)[]; y: (number | undefined)[] } {
+  // segs as [at, from, to]; dashes of one line share `at` and are joined
+  const place = (lines: number[], segs: number[][], k: number, lo: number, hi: number, past: number) => lines.map(v => {
+    const near = segs.filter(s => Math.abs(s[0] - v) < 0.25 * k && s[1] < hi + past * 4 && s[2] > lo - past * 4).sort((m, n) => m[0] - n[0]);
+    const runs: { at: number; from: number; to: number }[] = [];
+    for (const [at, from, to] of near) {
+      const r = runs[runs.length - 1];
+      if (r && at - r.at < 0.0015) { r.from = Math.min(r.from, from); r.to = Math.max(r.to, to); r.at = (r.at + at) / 2; } else runs.push({ at, from, to });
+    }
+    return runs.filter(r => Math.min(r.to, hi) - Math.max(r.from, lo) >= 0.6 * (hi - lo) && (r.from < lo - past || r.to > hi + past))
+      .sort((m, n) => Math.abs(m.at - v) - Math.abs(n.at - v))[0]?.at;
+  });
+  // two lines placed on one drawn line: that axis is not placed
+  const rising = (ls: (number | undefined)[]) => { const d = ls.filter(v => v !== undefined) as number[]; return d.every((v, i) => i === 0 || v > d[i - 1] + 0.002) ? ls : ls.map(() => undefined); };
+  const { xs, ys } = pl;
+  return {
+    x: rising(place(xs, p.vsegs || [], pl.xChain.scale, ys[0], ys[ys.length - 1], 0.5 * pl.yChain.scale)),
+    y: rising(place(ys, (p.hsegs || []).map(h => [h[1], h[0], h[2]]), pl.yChain.scale, xs[0], xs[xs.length - 1], 0.5 * pl.xChain.scale)),
+  };
+}
+
+/**
  * Rows and columns of a dimension-chain grid come from the chain, which may run past this drawing (one chain for
  * two drawings side by side, or the cantilever edges of the drawing beside it). An outer row or column with no
  * line drawn on it inside this plan is not part of it. Pages without drawn lines keep the chain as it is.
@@ -592,8 +627,10 @@ function gapCrossed(p: PageOcr, lo: number, hi: number, span0: number, span1: nu
 function trimUndrawn(p: PageOcr, pl: Plan): Plan {
   if (pl.drawn || !p.hsegs?.length || !p.vsegs?.length) return pl;
   let { xs, ys } = pl;
-  const rowDrawn = (y: number) => p.hsegs!.some(s => Math.abs(s[1] - y) < 0.003 && s[0] < xs[xs.length - 1] && s[2] > xs[0]);
-  const colDrawn = (x: number) => p.vsegs!.some(s => Math.abs(s[0] - x) < 0.003 && s[1] < ys[ys.length - 1] && s[2] > ys[0]);
+  // a gridline drawn a little beside where the chain put it (dimension text off mid-bay) is still drawn
+  const placed = drawnPlace(p, pl), gx = new Set(pl.xs.filter((_, i) => placed.x[i] !== undefined)), gy = new Set(pl.ys.filter((_, i) => placed.y[i] !== undefined));
+  const rowDrawn = (y: number) => gy.has(y) || p.hsegs!.some(s => Math.abs(s[1] - y) < 0.003 && s[0] < xs[xs.length - 1] && s[2] > xs[0]);
+  const colDrawn = (x: number) => gx.has(x) || p.vsegs!.some(s => Math.abs(s[0] - x) < 0.003 && s[1] < ys[ys.length - 1] && s[2] > ys[0]);
   while (ys.length > 2 && !rowDrawn(ys[ys.length - 1])) ys = ys.slice(0, -1);
   while (ys.length > 2 && !rowDrawn(ys[0])) ys = ys.slice(1);
   while (xs.length > 2 && !colDrawn(xs[xs.length - 1])) xs = xs.slice(0, -1);
@@ -777,6 +814,22 @@ const overlaps = (a: number[], b: number[]) => a[0] < b[2] && a[2] > b[0] && a[1
 function plansOn(p: PageOcr, den: number | undefined, tags: OcrWord[]): Plan[] {
   const xChains = findChains(p.words, 'x', p.width, den);
   const yChains = findChains(p.words, 'y', p.height, den);
+  const cand = (xc: Chain, yc: Chain): Plan | undefined => {
+    if (Math.abs(xc.scale - yc.scale * (p.height / p.width)) / xc.scale > 0.15) return;
+    const x0 = xc.lines[0], x1 = xc.lines[xc.lines.length - 1];
+    const region: [number, number, number, number] = [x0 - 0.04, yc.lines[0] - 0.06, x1 + 0.06, yc.lines[yc.lines.length - 1] + 0.06];
+    const tolX = 0.6 * xc.scale, tolY = 0.6 * yc.scale;
+    let score = 0, inside = 0;
+    for (const t of tags) {
+      const x = cx(t), y = cy(t);
+      if (x < region[0] || x > region[2] || y < region[1] || y > region[3]) continue;
+      inside++;
+      const dx = Math.min(...xc.lines.map(l => Math.abs(l - x))), dy = Math.min(...yc.lines.map(l => Math.abs(l - y)));
+      if (dx < 2 * tolX || dy < 2 * tolY) score += 1;
+    }
+    if (!inside || score / inside < 0.6) return;
+    return { xs: xc.lines, ys: yc.lines, xChain: xc, yChain: yc, region, score: score + 0.1 * (xc.dims.length + yc.dims.length) };
+  };
   const cands: Plan[] = [];
   for (const xc of xChains) {
     const x0 = xc.lines[0], x1 = xc.lines[xc.lines.length - 1];
@@ -785,27 +838,27 @@ function plansOn(p: PageOcr, den: number | undefined, tags: OcrWord[]): Plan[] {
       const yFit = (yc.across < x0 + 0.05 && yc.across > x0 - 0.25) || (yc.across > x1 - 0.05 && yc.across < x1 + 0.25) || (yc.across >= x0 && yc.across <= x1);
       const xFit = (xc.across < y0 + 0.05 && xc.across > y0 - 0.25) || (xc.across > y1 - 0.05 && xc.across < y1 + 0.25) || (xc.across >= y0 && xc.across <= y1);
       if (!yFit || !xFit) continue;
-      if (Math.abs(xc.scale - yc.scale * (p.height / p.width)) / xc.scale > 0.15) continue;
-      const region: [number, number, number, number] = [x0 - 0.04, yc.lines[0] - 0.06, x1 + 0.06, yc.lines[yc.lines.length - 1] + 0.06];
-      const tolX = 0.6 * xc.scale, tolY = 0.6 * yc.scale;
-      let score = 0, inside = 0;
-      for (const t of tags) {
-        const x = cx(t), y = cy(t);
-        if (x < region[0] || x > region[2] || y < region[1] || y > region[3]) continue;
-        inside++;
-        const dx = Math.min(...xc.lines.map(l => Math.abs(l - x))), dy = Math.min(...yc.lines.map(l => Math.abs(l - y)));
-        if (dx < 2 * tolX || dy < 2 * tolY) score += 1;
-      }
-      if (!inside || score / inside < 0.6) continue;
-      cands.push({ xs: xc.lines, ys: yc.lines, xChain: xc, yChain: yc, region, score: score + 0.1 * (xc.dims.length + yc.dims.length) });
+      const c = cand(xc, yc);
+      if (c) cands.push(c);
     }
   }
   const plans: Plan[] = [];
-  for (const c of cands.sort((a, b) => b.score - a.score)) {
-    if (c.score < 3) break;
-    if (plans.some(pl => overlaps(c.region, pl.region))) continue;
-    plans.push(c);
-  }
+  const pick = (cs: Plan[]) => {
+    for (const c of cs.sort((a, b) => b.score - a.score)) {
+      if (c.score < 3) break;
+      if (plans.some(pl => overlaps(c.region, pl.region))) continue;
+      plans.push(c);
+    }
+  };
+  pick(cands);
+  // plans drawn side by side share one row axis, dimensioned once beside the first plan: an x chain written in the
+  // same row as a found plan's x chain, clear of every plan, takes that plan's y axis
+  pick(xChains.flatMap(xc => {
+    if (plans.some(pl => pl.xChain === xc)) return [];
+    const host = plans.find(pl => !pl.yShared && Math.abs(pl.xChain.across - xc.across) < 0.015);
+    const c = host && cand(xc, host.yChain);
+    return c ? [{ ...c, yShared: true }] : [];
+  }));
   return plans.sort((a, b) => a.region[0] - b.region[0]);
 }
 
@@ -1389,7 +1442,7 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
     if (plans.length) {
       const instances: PlanInstance[] = [];
       const planLevels: string[] = [];
-      const grids: { x: GridAxisMark[]; y: GridAxisMark[] }[] = [];
+      const grids: { title: string; x: GridAxisMark[]; y: GridAxisMark[] }[] = [];
       let footingPlan = false, labelsAssumed = false;
       if (den) for (const pl of plans) for (const c of pl.columns || []) planColumnSizes.push({ ...measured(c.r, p, den), page: p.page });
       plans.forEach(pl => {
@@ -1407,14 +1460,19 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
           : isSteel ? 'แปลนโครงหลังคา' : `แปลนคาน ชั้น ${++framingIdx}`;
         const level = isFooting ? 'ฐานราก' : isSteel ? 'หลังคา' : `ชั้น ${framingIdx}`;
         planLevels.push(level);
-        const xRead = pl.xLabels || bubbleLabels(p, pl.xs, pl.ys, true);
-        const yRead = pl.yLabels || bubbleLabels(p, pl.ys, pl.xs, false);
+        const drawnAt = gridFromReference ? { x: [], y: [] } : drawnPlace(p, pl);
+        const xOn = pl.xs.map((v, i) => drawnAt.x[i] ?? v), yOn = pl.ys.map((v, i) => drawnAt.y[i] ?? v);
+        const xRead = pl.xLabels || bubbleLabels(p, xOn, yOn, true);
+        const yRead = pl.yLabels || bubbleLabels(p, yOn, xOn, false);
         if (!xRead || !yRead) labelsAssumed = true;
         const xLab = xRead || pl.xs.map((_, i) => String(i + 1));
         const yLab = yRead || pl.ys.map((_, i) => LETTERS[i]);
+        // where the line is drawn on this page (a grid taken from another sheet has no place here)
+        const posOf = (v: number | undefined) => (v === undefined ? {} : { pos: Number(v.toFixed(4)) });
         grids.push({
-          x: pl.xs.map((v, i) => ({ label: xLab[i], offset_m: pl.drawn ? Number(pl.drawn.x.slice(0, i).reduce((m, n) => m + n, 0).toFixed(2)) : Number(((v - pl.xs[0]) / pl.xChain.scale).toFixed(2)) })),
-          y: pl.ys.map((v, i) => ({ label: yLab[i], offset_m: pl.drawn ? Number(pl.drawn.y.slice(0, i).reduce((m, n) => m + n, 0).toFixed(2)) : Number(((v - pl.ys[0]) / pl.yChain.scale).toFixed(2)) })),
+          title,
+          x: pl.xs.map((v, i) => ({ label: xLab[i], ...posOf(drawnAt.x[i]), offset_m: pl.drawn ? Number(pl.drawn.x.slice(0, i).reduce((m, n) => m + n, 0).toFixed(2)) : Number(((v - pl.xs[0]) / pl.xChain.scale).toFixed(2)) })),
+          y: pl.ys.map((v, i) => ({ label: yLab[i], ...posOf(drawnAt.y[i]), offset_m: pl.drawn ? Number(pl.drawn.y.slice(0, i).reduce((m, n) => m + n, 0).toFixed(2)) : Number(((v - pl.ys[0]) / pl.yChain.scale).toFixed(2)) })),
         });
         const tolX = 0.6 * pl.xChain.scale, tolY = 0.6 * pl.yChain.scale;
         if (isSteel) return;
@@ -1611,10 +1669,11 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
         sheet_type: footingPlan ? 'footing_plan' : 'framing_plan',
         sheet_title: plans.length === 1 ? (instances[0]?.plan_title || '') : undefined,
         level: planLevels.length === 1 ? planLevels[0] : undefined,
-        grid: grids[0],
+        grid: grids[0] && { x: grids[0].x, y: grids[0].y },
+        ...(grids.length > 1 ? { plan_grids: grids } : {}),
         instances,
         sections: [],
-        notes: [...(den ? [`มาตราส่วน 1:${den}`] : []), ...(gridFromReference ? ['กริดจากแผ่นแบบแม่แบบเดียวกัน (อ่านเส้นบอกระยะไม่ได้)'] : []), ...(labelsAssumed ? ['ชื่อกริดสมมติตามลำดับ (อ่านวงกลมชื่อกริดไม่ได้) — ตรวจกับแบบ'] : [])],
+        notes: [...(den ? [`มาตราส่วน 1:${den}`] : []), ...(gridFromReference ? ['กริดจากแผ่นแบบแม่แบบเดียวกัน (อ่านเส้นบอกระยะไม่ได้)'] : []), ...(labelsAssumed ? ['ชื่อกริดสมมติตามลำดับ (อ่านวงกลมชื่อกริดไม่ได้) — ตรวจกับแบบ'] : []), ...(plans.some(pl => pl.yShared) ? ['แปลนที่วางข้างกันใช้แกนแนวนอน (Y) จากแปลนข้างเคียง (ไม่มีระยะแนว Y ของตัวเอง) — ตรวจกับแบบ'] : [])],
       });
       tagWords = tagWords.filter(t => !plans.some(pl => inRegion(pl, t.w)));
       if (!tagWords.length) continue;

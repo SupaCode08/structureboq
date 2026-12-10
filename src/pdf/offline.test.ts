@@ -9,7 +9,7 @@ import { extractSmallStrokes, rasterize } from './vectorText.ts';
 import { parseDxf } from './dxfParser.ts';
 import { ocrPdfPage, parsePageSpec, partitionDrawingPages } from './pdfOcrPipeline.ts';
 import type { OcrWord, PageOcr } from './types.ts';
-import { mergeSheetReadings } from '../engine/sheetMerge.ts';
+import { mergeSheetReadings, type SheetReading } from '../engine/sheetMerge.ts';
 import { computeProject } from '../engine/qsEngine.ts';
 
 const VP = { width: 842, height: 595, transform: [1, 0, 0, -1, 0, 595] };
@@ -107,6 +107,77 @@ test('Rule reader: grid from the dimension chain, tags tied to grid spans and ba
   assert.ok(computeProject(slabs, 'x').items.every(i => i.status !== 'REJECTED'), 'the second panel is not a duplicate');
   const sec = readings.find(r => r.page === 34)!.sections.find(s => s.tag === 'GB1')!;
   assert.equal(sec.width_m, 0.15); assert.equal(sec.depth_m, 0.35); assert.equal(sec.top_rebar, '2-DB16');
+});
+
+test('Rule reader: two plans side by side share the rows dimensioned once at the left; each keeps its own columns', () => {
+  const hx = (v: number) => gx(6.6 + 3.37) + v * m; // second plan 3.37 m clear of the first (no bay fits the gap), 2.50 + 2.50, no row dimensions of its own
+  const plan: PageOcr = {
+    page: 30, width: W, height: H,
+    words: [
+      word('1:50', 700, 760),
+      word('2.70', gx(1.35), 200), word('1.50', gx(3.45), 200), word('2.40', gx(5.4), 200),
+      word('3.60', 240, gy(1.8), true), word('1.80', 240, gy(4.5), true),
+      word('GB2', gx(1.35), gy(0) - 8), word('GB2', gx(4.2), gy(0) - 8), word('GB1', gx(0) - 8, gy(1.8), true), word('GB1', gx(6.6) - 8, gy(1.8), true),
+      word('2.50', hx(1.25), 200), word('2.50', hx(3.75), 200),
+      word('B5', hx(1.25), gy(0) - 8), word('B5', hx(3.75), gy(0) - 8), word('B6', hx(0) - 8, gy(1.8), true), word('B6', hx(5) - 8, gy(1.8), true),
+    ],
+  };
+  const p = readSheets([plan]).readings.find(r => r.page === 30)!;
+  assert.equal(p.plan_grids?.length, 2);
+  const right = p.plan_grids!.find(g => g.x!.length === 3)!;
+  assert.deepEqual(right.x!.map(g => g.offset_m), [0, 2.5, 5]);
+  assert.deepEqual(right.y!.map(g => g.offset_m), [0, 3.6, 5.4]);
+  assert.ok(p.instances.some(i => i.tag === 'B5' && i.length_m === 2.5));
+  assert.ok(p.notes!.some(n => n.includes('แปลนข้างเคียง')), 'the borrowed row axis is flagged');
+});
+
+test('Merge: a plan beside another on one sheet measures from its own grid', () => {
+  const ax = (o: number[]) => o.map((offset_m, i) => ({ label: String(i + 1), offset_m }));
+  const sheet: SheetReading = {
+    page: 5, sheet_type: 'framing_plan', sections: [],
+    grid: { x: ax([0, 4]), y: [{ label: 'A', offset_m: 0 }] },
+    plan_grids: [
+      { title: 'แปลนคาน ชั้น 1', x: ax([0, 4]), y: [{ label: 'A', offset_m: 0 }] },
+      { title: 'แปลนคาน ชั้น 2', x: ax([0, 6]), y: [{ label: 'A', offset_m: 0 }] },
+    ],
+    instances: [
+      { tag: 'B8', member_type: 'BEAM', from_grid: 'A/1', to_grid: 'A/2', plan_title: 'แปลนคาน ชั้น 1', level: 'ชั้น 1' },
+      { tag: 'B9', member_type: 'BEAM', from_grid: 'A/1', to_grid: 'A/2', plan_title: 'แปลนคาน ชั้น 2', level: 'ชั้น 2' },
+    ],
+  };
+  const len = (tag: string) => mergeSheetReadings([sheet], 'x.pdf').members.find(x => x.tag === tag)!.length;
+  assert.equal(len('B8'), 4);
+  assert.equal(len('B9'), 6);
+});
+
+test('Rule reader: dimension text written off mid-bay still puts each gridline on the line drawn, so its bubble is read', () => {
+  const X = [0, 2.7, 4.2, 6.6], Y = [0, 3.6, 5.4];
+  const off = 7; // every dimension written 7 pt right of / below mid-bay (0.006 of the sheet: past the bubble match)
+  const top = gy(0) - 60, bottom = gy(5.4) + 30, left = gx(0) - 60, right = gx(6.6) + 30;
+  // dash-dot gridlines from the bubbles across the plan (line 4 drawn from the building's edge down past it, so the
+  // drawn lines alone give no full grid and the dimension chain is read); a wall face 0.10 m beside line 2, only inside the building
+  const vsegs: [number, number, number][] = X.slice(0, 3).flatMap(v => [0, 1, 2, 3, 4, 5, 6, 7].map(k => [nx(gx(v)), ny(top + 12 + k * 50), ny(Math.min(bottom, top + 12 + k * 50 + 40))] as [number, number, number]));
+  vsegs.push([nx(gx(6.6)), ny(gy(0)), ny(gy(5.4) + 45)], [nx(gx(2.8)), ny(gy(0)), ny(gy(5.4))]);
+  const hsegs: [number, number, number][] = Y.map(v => [nx(left + 12), ny(gy(v)), nx(right)]);
+  const bub = (xPt: number, yPt: number, t: string) => ({ c: [nx(xPt), ny(yPt), 0.018] as [number, number, number], w: word(t, xPt, yPt) });
+  const bubbles = [...X.map((v, i) => bub(gx(v), top, String(i + 1))), ...Y.map((v, i) => bub(left, gy(v), 'ABC'[i]))];
+  const plan: PageOcr = {
+    page: 31, width: W, height: H, vsegs, hsegs, circles: bubbles.map(b => b.c),
+    words: [
+      word('1:50', 700, 760),
+      word('2.70', gx(1.35) + off, 200), word('1.50', gx(3.45) + off, 200), word('2.40', gx(5.4) + off, 200),
+      word('3.60', 240, gy(1.8) + off, true), word('1.80', 240, gy(4.5) + off, true),
+      word('GB2', gx(1.35), gy(0) - 8), word('GB2', gx(3.45), gy(0) - 8), word('GB1', gx(0) - 8, gy(1.8), true), word('GB1', gx(6.6) - 8, gy(1.8), true),
+      ...bubbles.map(b => b.w),
+    ],
+  };
+  const p = readSheets([plan]).readings.find(r => r.page === 31)!;
+  assert.deepEqual(p.grid!.x!.map(g => g.label), ['1', '2', '3', '4']);
+  assert.deepEqual(p.grid!.y!.map(g => g.label), ['A', 'B', 'C']);
+  assert.deepEqual(p.grid!.x!.map(g => g.offset_m), [0, 2.7, 4.2, 6.6]);
+  X.forEach((v, i) => assert.ok(Math.abs(p.grid!.x![i].pos! - nx(gx(v))) < 0.001, `line ${i + 1} on the drawn line`));
+  Y.forEach((v, i) => assert.ok(Math.abs(p.grid!.y![i].pos! - ny(gy(v))) < 0.001, `row ${'ABC'[i]} on the drawn line`));
+  assert.ok(!p.notes!.some(n => n.includes('ชื่อกริดสมมติ')));
 });
 
 test('Geometry: column squares fix a misread grid, outlines give section sizes', () => {

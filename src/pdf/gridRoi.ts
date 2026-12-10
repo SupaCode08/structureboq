@@ -163,6 +163,9 @@ function gridOfSize(cands: Circle[], hsegs: HSeg[], vsegs: VSeg[]): { grid: Bubb
   return { grid: { x, y, bubbles }, reason: '' };
 }
 
+/** a grid bubble sits past the ends of the lines of the other axis, never between them (those are column dots or another axis' bubbles) */
+export const beyond = (at: number, cross: number[], d: number) => at < Math.min(...cross) - d / 2 || at > Math.max(...cross) + d / 2;
+
 export function detectBubbleGrid(circles: Circle[], hsegs: HSeg[], vsegs: VSeg[]): BubbleGrid | null {
   return findBubbleGrid(circles, hsegs, vsegs).grid;
 }

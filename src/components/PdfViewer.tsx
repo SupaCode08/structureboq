@@ -249,6 +249,7 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
     const arr = grid[axis];
     const out: React.ReactNode[] = arr.slice(0, -1).map((a, i) => {
       const b = arr[i + 1];
+      if ((a.plan ?? 0) !== (b.plan ?? 0)) return null; // the gap between two plans is not a bay
       const span = Math.abs(b.offsetM - a.offsetM);
       const gap = Math.abs(at(b.pos) - at(a.pos));
       if (gap < 44) return null; // no room between the two bubbles
