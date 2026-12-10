@@ -19,6 +19,10 @@ export interface BoqLine {
   pageHeight: number;
   /** box as displayed (normalized), when known */
   bboxNorm?: [number, number, number, number];
+  /** quantity × unit rate checked against the line's amounts: ok, corrected (both priced pairs agree on another quantity), or mismatch (flagged, kept as read) */
+  quantityCheck?: 'ok' | 'corrected' | 'mismatch';
+  /** the quantity as read, when the check corrected it */
+  quantityRead?: number;
 }
 
 export interface BoqDocument {
@@ -36,6 +40,24 @@ const num = (s: string): number | null => {
   const t = s.replace(/\s/g, '');
   return NUM.test(t) ? Number(t.replace(/,/g, '')) : null;
 };
+
+/**
+ * ปร.4 prices right of the unit: material rate, amount, labour rate, amount ('-' = blank cell).
+ * Each priced pair is a witness of the quantity (rate × quantity = amount, to rounding).
+ * One agreeing pair: the quantity is right. Both pairs agreeing on another quantity: the quantity was misread.
+ */
+export function checkQuantity(qty: number, money: (number | null)[]): { check?: 'ok' | 'corrected' | 'mismatch'; implied?: number } {
+  const pairs = [[money[0], money[1]], [money[2], money[3]]].filter(([r, a]) => r && a && r > 0 && a > 0) as [number, number][];
+  if (!pairs.length) return {};
+  const agrees = (q: number, [r, a]: [number, number]) => Math.abs(q * r - a) <= Math.max(1, 0.005 * a);
+  if (pairs.some(pr => agrees(qty, pr))) return { check: 'ok' };
+  const implied = pairs.map(([r, a]) => a / r);
+  if (pairs.length === 2) {
+    const q = Number(implied[0].toFixed(3));
+    if (pairs.every(pr => agrees(q, pr))) return { check: 'corrected', implied: q };
+  }
+  return { check: 'mismatch' };
+}
 
 /** OCR'd units: Thai glyphs misread as Latin ("nn." for กก.) or doubled marks ("ลบ.มม."). */
 export function normalizeUnitOcr(u: string): string {
@@ -129,6 +151,8 @@ function clusterRows(items: TextItem[], tol = 3.5): TextItem[][] {
 
 export function parseBoqPages(pages: PageText[], fileName: string): BoqDocument {
   const out: BoqDocument = { fileName, variants: [], lines: [], legacyFontPages: [], warnings: [] };
+  const corrected: string[] = [];
+  const mismatched: string[] = [];
   for (const pg of pages) {
     if (pg.legacyFont) out.legacyFontPages.push(pg.page);
     const items = pg.items.filter(i => i.str.trim()).map(i => ({ ...i, str: i.str.trim() }));
@@ -165,6 +189,7 @@ export function parseBoqPages(pages: PageText[], fileName: string): BoqDocument 
         : row.filter(s => s.x0 >= descX0 - 2 && s.x1 <= qtyX0 + 10 && !noParts.includes(s));
       const qtyParts = row.filter(s => s.x0 >= qtyX0 - 10 && s.x0 < unitX0 && !descParts.includes(s));
       const unitParts = row.filter(s => s.x0 >= unitX0 && s.x0 < unitX1);
+      const money = row.filter(s => s.x0 >= unitX1 && (num(s.str) !== null || /^-+$/.test(s.str))).map(s => num(s.str));
       let itemNo = join(noParts);
       let desc = join(descParts);
       if (pg.ocr) {
@@ -191,10 +216,17 @@ export function parseBoqPages(pages: PageText[], fileName: string): BoqDocument 
       if (qty === null) continue;
       const used = [...descParts, ...qtyParts, ...unitParts];
       const description = ctx ? `${ctx} ${desc}`.trim() : desc;
+      const chk = checkQuantity(qty, money);
+      const where = `${itemNo || description.slice(0, 30)} น.${pg.page}`;
+      if (chk.check === 'corrected') {
+        corrected.push(`${where}: ${qty} → ${chk.implied}`);
+      } else if (chk.check === 'mismatch') mismatched.push(`${where} (${qty} ${unit})`);
       out.lines.push({
         page: pg.page,
         bbox: [Math.min(...row.map(s => s.x0)), Math.min(...row.map(s => s.y0)), Math.max(...(used.length ? used : row).map(s => s.x1)), Math.max(...row.map(s => s.y1))],
-        itemNo, description, quantity: qty, unit, section, sheetTitle,
+        itemNo, description, quantity: chk.check === 'corrected' ? chk.implied! : qty, unit, section, sheetTitle,
+        ...(chk.check ? { quantityCheck: chk.check } : {}),
+        ...(chk.check === 'corrected' ? { quantityRead: qty } : {}),
         key: classifyBoqLine(description, unit),
         pageWidth: pg.width, pageHeight: pg.height,
         bboxNorm: unionNb(used.length ? used : row),
@@ -202,6 +234,8 @@ export function parseBoqPages(pages: PageText[], fileName: string): BoqDocument 
     }
   }
   if (!out.lines.length) out.warnings.push("ไม่พบตาราง ปร.4 ที่อ่านได้ (ต้องมีหัวตาราง 'รายการ / จำนวน / หน่วย')");
+  if (corrected.length) out.warnings.push(`แก้ปริมาณตามผลคูณราคา (ค่าวัสดุและค่าแรงให้ปริมาณเดียวกัน) ${corrected.length} บรรทัด: ${corrected.join('; ')}`);
+  if (mismatched.length) out.warnings.push(`ปริมาณไม่ตรงผลคูณราคา × ปริมาณ ${mismatched.length} บรรทัด — ใช้ค่าที่อ่านได้ ตรวจต้นฉบับ: ${mismatched.join('; ')}`);
   if (out.legacyFontPages.length) out.warnings.push(`ถอดรหัสฟอนต์ไทยแบบเก่า (legacy Thai font) แล้ว ${out.legacyFontPages.length} หน้า`);
   return out;
 }
@@ -217,7 +251,8 @@ export function boqTotalsByVariant(doc: BoqDocument): Record<string, BoqTotals> 
       const t = (totals[ln.key] ||= { quantity: 0, unit: ln.unit, sources: [] });
       t.quantity = Number((t.quantity + ln.quantity).toFixed(3));
       t.sources.push({
-        page: ln.page, bbox: ln.bboxNorm ?? ln.bbox, text: `${ln.itemNo} ${ln.description}`.trim(), quantity: ln.quantity, unit: ln.unit,
+        page: ln.page, bbox: ln.bboxNorm ?? ln.bbox, quantity: ln.quantity, unit: ln.unit,
+        text: `${ln.itemNo} ${ln.description}`.trim() + (ln.quantityCheck === 'corrected' ? ` (แก้จาก ${ln.quantityRead} ตามผลคูณราคา)` : ln.quantityCheck === 'mismatch' ? ' (ปริมาณไม่ตรงผลคูณราคา — ตรวจต้นฉบับ)' : ''),
         page_width: ln.bboxNorm ? 1 : ln.pageWidth, page_height: ln.bboxNorm ? 1 : ln.pageHeight,
       });
     }
