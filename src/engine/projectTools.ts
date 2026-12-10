@@ -4,7 +4,7 @@
  */
 import type { BOQProjectResult, ExtractedMember, FactorFParams, MaterialSpecs } from './qsEngine';
 import type { ReviewLogEntry } from './reviewLog';
-import type { SheetReading } from './sheetMerge';
+import type { GridAxisMark, PlanInstance, SheetReading } from './sheetMerge';
 
 export interface PrivatePricingConfig {
   mode: 'gov' | 'private';
@@ -192,6 +192,8 @@ export interface GridAxisLine {
   offsetM: number;
   /** From a bubble crop: true = sits on the gridline drawn on the sheet, false = only the bubble middle was found */
   onDrawnLine?: boolean;
+  /** which plan of the page the line belongs to, when plans drawn side by side (or stacked) each have their own lines on this axis */
+  plan?: number;
 }
 
 export interface PageGrid {
@@ -334,16 +336,23 @@ export function mergeDetectedGridAxis(
 ): PageGrid {
   const order = positions.map((_, i) => i).sort((a, b) => positions[a] - positions[b]);
   const sorted = order.map(i => positions[i]);
-  const old = prev?.[axis];
+  // an axis holding several plans' lines: the crop redoes only the plan it covers, the other plans' lines stay
+  const pad = sorted.length > 1 ? (sorted[sorted.length - 1] - sorted[0]) / (sorted.length - 1) / 2 : 0.02;
+  const inCrop = (l: GridAxisLine) => l.pos >= sorted[0] - pad && l.pos <= sorted[sorted.length - 1] + pad;
+  const planned = !!prev?.[axis].some(l => l.plan !== undefined);
+  const others = planned ? prev![axis].filter(l => !inCrop(l)).map(l => ({ ...l })) : [];
+  const old = planned ? prev![axis].filter(inCrop) : prev?.[axis];
+  const plan = planned ? (old!.find(l => l.plan !== undefined)?.plan ?? Math.max(...others.map(l => l.plan ?? 0)) + 1) : undefined;
   // the same bubbles cropped again (to centre the lines): keep the names and distances already entered
   const keep = old && old.length === sorted.length ? [...old].sort((a, b) => a.pos - b.pos) : null;
   // spacing is unknown until the user enters a distance: offsets stay 0 (shown as "?"), never a guessed 3 m bay
-  const lines: GridAxisLine[] = sorted.map((pos, i) => ({
+  const lines: GridAxisLine[] = [...others, ...sorted.map((pos, i) => ({
     label: keep ? keep[i].label : axis === 'x' ? String(i + 1) : String.fromCharCode(65 + (i % 26)),
     pos: clamp01(pos),
     offsetM: keep ? keep[i].offsetM : 0,
+    ...(plan !== undefined ? { plan } : {}),
     ...(onDrawnLine ? { onDrawnLine: onDrawnLine[order[i]] } : {}),
-  }));
+  }))].sort((a, b) => a.pos - b.pos);
   return {
     x: axis === 'x' ? lines : (prev?.x ? prev.x.map(l => ({ ...l })) : []),
     y: axis === 'y' ? lines : (prev?.y ? prev.y.map(l => ({ ...l })) : []),
@@ -373,10 +382,14 @@ export function calibrateGridPairDistance(
   rescaleAll = true,
 ): PageGrid {
   if (!Number.isFinite(distanceM) || distanceM <= 0) return grid;
-  const lines = grid[axis].map(l => ({ ...l })).sort((a, b) => a.pos - b.pos);
-  const lo = Math.min(idxA, idxB);
-  const hi = Math.max(idxA, idxB);
-  if (lo < 0 || hi >= lines.length || lo === hi) return grid;
+  const all = grid[axis].map(l => ({ ...l })).sort((a, b) => a.pos - b.pos);
+  if (Math.min(idxA, idxB) < 0 || Math.max(idxA, idxB) >= all.length || idxA === idxB) return grid;
+  // distances are measured within one plan: each plan's lines count from its own first line
+  const plan = all[idxA].plan ?? 0;
+  if ((all[idxB].plan ?? 0) !== plan) return grid;
+  const lines = all.filter(l => (l.plan ?? 0) === plan);
+  const lo = lines.indexOf(all[Math.min(idxA, idxB)]);
+  const hi = lines.indexOf(all[Math.max(idxA, idxB)]);
 
   // an axis with no spacing yet (all offsets equal) can only be scaled from the picked pair
   const calibrated = lines.some(l => l.offsetM !== lines[0].offsetM);
@@ -395,7 +408,7 @@ export function calibrateGridPairDistance(
       lines[i].offsetM = Number(((lines[i].pos - basePos) * mPerUnit).toFixed(3));
     }
   }
-  return axis === 'x' ? { ...grid, x: lines } : { ...grid, y: lines };
+  return axis === 'x' ? { ...grid, x: all } : { ...grid, y: all };
 }
 
 /** Fit the reading's grid offsets (m) to page positions from its placed instances; a map is null where it cannot be fitted. */
@@ -443,9 +456,9 @@ const gridFromMaps = (gx: { label: string; offset_m: number }[], gy: { label: st
   y: gy.map(m => ({ label: m.label, pos: clamp01(mapY(m.offset_m)), offsetM: m.offset_m })).sort((a, b) => a.pos - b.pos),
 });
 
-/** Build an editable PageGrid from an OCR SheetReading (using placed instances to map meters -> page pos). */
-export function seedPageGridFromReading(reading?: SheetReading): PageGrid | null {
-  const fit = fitReadingGrid(reading);
+/** One plan's grid: each line where the reader saw it drawn, else placed from the instances (meters -> page pos). */
+function seedPlanGrid(grid?: SheetReading['grid'], instances: PlanInstance[] = []): PageGrid | null {
+  const fit = fitReadingGrid({ page: 0, sheet_type: '', sections: [], grid, instances });
   if (!fit) return null;
   // unfitted axis: spread its lines evenly so the user can drag them into place
   const fallbackMap = (arr: { offset_m: number }[]) => {
@@ -454,7 +467,28 @@ export function seedPageGridFromReading(reading?: SheetReading): PageGrid | null
     const span = Math.max(1e-3, max - min);
     return (offsetM: number) => 0.18 + ((offsetM - min) / span) * 0.64;
   };
-  return gridFromMaps(fit.gx, fit.gy, fit.mapX || fallbackMap(fit.gx), fit.mapY || fallbackMap(fit.gy));
+  // the drawn place when the reader saw every line of the axis drawn, else fitted to the instances, else spread out
+  const lines = (marks: GridAxisMark[], map: ((m: number) => number) | null) => {
+    const place = marks.every(m => m.pos !== undefined) ? (m: GridAxisMark) => m.pos! : (m: GridAxisMark) => (map || fallbackMap(marks))(m.offset_m);
+    return marks.map(m => ({ label: m.label, pos: clamp01(place(m)), offsetM: m.offset_m })).sort((a, b) => a.pos - b.pos);
+  };
+  return { x: lines(fit.gx, fit.mapX), y: lines(fit.gy, fit.mapY) };
+}
+
+/**
+ * Build an editable PageGrid from an OCR SheetReading. Several plans on one page: an axis the plans share
+ * (same lines in the same place) is drawn once, otherwise each plan's lines are kept, tagged with `plan`.
+ */
+export function seedPageGridFromReading(reading?: SheetReading): PageGrid | null {
+  const plans = reading?.plan_grids;
+  if (!reading || !plans || plans.length < 2) return seedPlanGrid(reading?.grid, reading?.instances);
+  const each = plans.map(g => seedPlanGrid(g, reading.instances.filter(i => (i.plan_title || '') === g.title)));
+  if (each.some(g => !g)) return seedPlanGrid(reading.grid, reading.instances);
+  const key = (ls: GridAxisLine[]) => ls.map(l => `${l.label}:${l.offsetM}:${l.pos.toFixed(3)}`).join();
+  const axis = (ax: 'x' | 'y') => each.every(g => key(g![ax]) === key(each[0]![ax]))
+    ? each[0]![ax]
+    : each.flatMap((g, k) => g![ax].map(l => ({ ...l, plan: k }))).sort((a, b) => a.pos - b.pos);
+  return { x: axis('x'), y: axis('y') };
 }
 
 /** Snap a normalized (x, y) click directly against an interactive PageGrid. */
@@ -474,7 +508,7 @@ export function snapPointToPageGrid(
     const dy = Math.abs(nearY.pos - point.y);
     if (dy < 0.045 && dx >= 0.02) {
       const i = xs.findIndex((m, k) => k < xs.length - 1 && point.x >= m.pos && point.x <= xs[k + 1].pos);
-      if (i >= 0) {
+      if (i >= 0 && (xs[i].plan ?? 0) === (xs[i + 1].plan ?? 0)) {
         const a = xs[i], b = xs[i + 1];
         return {
           gridLocation: `${a.label}/${nearY.label}-${b.label}/${nearY.label}`,
@@ -486,7 +520,7 @@ export function snapPointToPageGrid(
     }
     if (dx < 0.045 && dy >= 0.02) {
       const j = ys.findIndex((m, k) => k < ys.length - 1 && point.y >= m.pos && point.y <= ys[k + 1].pos);
-      if (j >= 0) {
+      if (j >= 0 && (ys[j].plan ?? 0) === (ys[j + 1].plan ?? 0)) {
         const a = ys[j], b = ys[j + 1];
         return {
           gridLocation: `${nearX.label}/${a.label}-${nearX.label}/${b.label}`,
@@ -511,9 +545,15 @@ export function applyGridSpansToMembers(
   page: number,
   axis?: 'x' | 'y',
 ): { index: number; patch: Partial<ExtractedMember> }[] {
+  // several plans on one page share grid names (each has its own "1"): a member reads the lines of the plan it sits in
+  const planAt = (ls: GridAxisLine[], at?: number) => {
+    if (at === undefined || !ls.some(l => l.plan)) return undefined;
+    const span = (k: number) => ls.filter(l => (l.plan ?? 0) === k).map(l => l.pos);
+    return [...new Set(ls.map(l => l.plan ?? 0))].find(k => at >= Math.min(...span(k)) - 0.02 && at <= Math.max(...span(k)) + 0.02);
+  };
   // only the calibrated axis: the other one may still hold no or stale spacing
-  const xMap = new Map(axis === 'y' ? [] : grid.x.map(l => [l.label.toUpperCase(), l.offsetM]));
-  const yMap = new Map(axis === 'x' ? [] : grid.y.map(l => [l.label.toUpperCase(), l.offsetM]));
+  const labelMap = (ls: GridAxisLine[], skip: boolean, plan?: number) =>
+    new Map(skip ? [] : ls.filter(l => plan === undefined || (l.plan ?? 0) === plan).map(l => [l.label.toUpperCase(), l.offsetM]));
   const updates: { index: number; patch: Partial<ExtractedMember> }[] = [];
 
   for (let i = 0; i < members.length; i++) {
@@ -521,6 +561,9 @@ export function applyGridSpansToMembers(
     if (m.memberType !== 'BEAM' || !m.gridLocation) continue;
     const onPage = !m.provenance?.evidence?.length || m.provenance.evidence.some(e => e.page === page);
     if (!onPage) continue;
+    const box = m.provenance?.evidence?.find(e => e.page === page && e.bboxNorm)?.bboxNorm;
+    const xMap = labelMap(grid.x, axis === 'y', planAt(grid.x, box && (box[0] + box[2]) / 2));
+    const yMap = labelMap(grid.y, axis === 'x', planAt(grid.y, box && (box[1] + box[3]) / 2));
     // Matches "1/A-2/A", "A/1-A/2", "1/A–2/A"
     const match = m.gridLocation.toUpperCase().match(/^([A-Z0-9ก-ฮ]+)\/([A-Z0-9ก-ฮ]+)\s*[-–]\s*([A-Z0-9ก-ฮ]+)\/([A-Z0-9ก-ฮ]+)$/);
     if (!match) continue;

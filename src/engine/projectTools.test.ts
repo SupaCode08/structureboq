@@ -22,6 +22,7 @@ import {
   snapPointToGrid,
   unusedBackupPdfs,
   snapPointToPageGrid,
+  seedPageGridFromReading,
 } from './projectTools.ts';
 import { buildPdfFromJpegs } from '../export/pinnedPdf.ts';
 import type { ExtractedMember } from './qsEngine.ts';
@@ -305,4 +306,30 @@ test('unusedBackupPdfs keeps only drawings a backup slot points to', () => {
   const rec = (pdfKey?: string) => ({ savedAt: '', projectName: 'p', memberCount: 1, raw: '{}', pdfKey });
   assert.deepEqual(unusedBackupPdfs([rec('k2'), rec('k1')], ['k0', 'k1', 'k2']), ['k0']);
   assert.deepEqual(unusedBackupPdfs([rec('k2'), undefined, rec()], ['k1', 'k2']), ['k1']);
+});
+
+test('two plans side by side on one page: rows drawn once, each plan keeps its own columns, spans stay inside a plan', () => {
+  const rows = [{ label: 'A', offset_m: 0, pos: 0.3 }, { label: 'B', offset_m: 4, pos: 0.6 }];
+  const cols = (x0: number, bay: number) => [0, 1, 2].map(i => ({ label: String(i + 1), offset_m: i * bay, pos: x0 + i * 0.1 }));
+  const reading: SheetReading = {
+    page: 12, sheet_type: 'framing_plan', sections: [], instances: [],
+    grid: { x: cols(0.1, 3), y: rows },
+    plan_grids: [{ title: 'แปลนคาน ชั้น 1', x: cols(0.1, 3), y: rows }, { title: 'แปลนโครงหลังคา', x: cols(0.6, 3.2), y: rows }],
+  };
+  const g = seedPageGridFromReading(reading)!;
+  assert.deepEqual(g.y.map(l => [l.label, l.pos, l.plan]), [['A', 0.3, undefined], ['B', 0.6, undefined]]);
+  assert.deepEqual(g.x.map(l => [l.label, l.pos, l.plan]), [['1', 0.1, 0], ['2', 0.2, 0], ['3', 0.3, 0], ['1', 0.6, 1], ['2', 0.7, 1], ['3', 0.8, 1]]);
+  // no beam across the gap between the plans
+  assert.equal(snapPointToPageGrid({ x: 0.45, y: 0.3 }, g, 'BEAM'), null);
+  assert.equal(snapPointToPageGrid({ x: 0.65, y: 0.3 }, g, 'BEAM')!.spanM, 3.2);
+  // a distance between two lines of different plans is refused; inside a plan it counts from that plan's first line
+  assert.equal(calibrateGridPairDistance(g, 'x', 2, 3, 5), g);
+  const cal = calibrateGridPairDistance(g, 'x', 3, 4, 3.5, false);
+  assert.deepEqual(cal.x.map(l => l.offsetM), [0, 3, 6, 0, 3.5, 6.7]);
+  // a beam named 1/A-2/A in the right plan takes that plan's 1-2
+  const beam = { ...sampleBeam, gridLocation: '1/A-2/A', length: 3, provenance: { evidence: [{ page: 12, bboxNorm: [0.62, 0.29, 0.68, 0.31] as [number, number, number, number], label: 'x', method: 'vision' as const }], fieldSources: {}, confidence: 1, conflicts: [] } };
+  assert.equal(applyGridSpansToMembers([beam], cal, 12, 'x')[0].patch.length, 3.5);
+  // cropping the left plan's bubbles again re-centres its three lines; the right plan's lines stay as they were
+  const re = mergeDetectedGridAxis(cal, 'x', [0.205, 0.105, 0.305]);
+  assert.deepEqual(re.x.map(l => [l.label, l.pos, l.plan, l.offsetM]), [['1', 0.105, 0, 0], ['2', 0.205, 0, 3], ['3', 0.305, 0, 6], ['1', 0.6, 1, 0], ['2', 0.7, 1, 3.5], ['3', 0.8, 1, 6.7]]);
 });

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   detectBubbleGrid,
+  beyond,
   gridRoi,
   keepJob,
   cropRaster,
@@ -125,4 +126,12 @@ test('cropRaster and offsetWords: round-trip returns words to page coordinates',
   assert.ok(Math.abs(mapped.y0 - 0.375) < 1e-6);
   assert.ok(Math.abs(mapped.x1 - 0.5) < 1e-6);
   assert.ok(Math.abs(mapped.y1 - 0.5) < 1e-6);
+});
+
+test('a bubble names a grid line only from beyond the other axis, not from a column dot or the other axis inside it', () => {
+  const ys = [0.3, 0.5, 0.7];
+  assert.ok(beyond(0.2, ys, 0.03));   // above the top row: the column's bubble
+  assert.ok(beyond(0.8, ys, 0.03));   // below the bottom row
+  assert.ok(!beyond(0.5, ys, 0.03));  // on a crossing: a column dot
+  assert.ok(!beyond(0.29, ys, 0.03)); // touching the top row
 });
