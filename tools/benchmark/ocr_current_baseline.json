@@ -1,11 +1,11 @@
 {
-  "ocrId": "7992a048e176b8afe1f4261a8b8a3d1be10272e82c43c6c1d5f9c76f1462f262",
-  "generatedAt": "2026-11-11T13:35:05.830Z",
+  "ocrId": "11a5fea64f9715e6b5916298a2f488bbd827b6da6a4c3427d2e3a44cc0745c79",
+  "generatedAt": "2026-12-12T15:57:44.406Z",
   "sets": {
     "house_ready_1": {
-      "right": 45,
+      "right": 56,
       "wrong": 0,
-      "missing": 7,
+      "missing": 1,
       "byCategory": {
         "grid": {
           "right": 2,
@@ -13,31 +13,31 @@
           "missing": 0
         },
         "tag": {
-          "right": 9,
+          "right": 10,
           "wrong": 0,
           "missing": 0
         },
         "count": {
-          "right": 6,
+          "right": 7,
           "wrong": 0,
           "missing": 0
         },
         "dimension": {
-          "right": 17,
+          "right": 18,
           "wrong": 0,
           "missing": 1
         },
         "rebar": {
-          "right": 11,
+          "right": 19,
           "wrong": 0,
-          "missing": 6
+          "missing": 0
         }
       }
     },
     "house_ready_2": {
-      "right": 53,
+      "right": 57,
       "wrong": 0,
-      "missing": 4,
+      "missing": 0,
       "byCategory": {
         "grid": {
           "right": 2,
@@ -60,16 +60,16 @@
           "missing": 0
         },
         "rebar": {
-          "right": 12,
+          "right": 16,
           "wrong": 0,
-          "missing": 4
+          "missing": 0
         }
       }
     },
     "house_ready_4": {
-      "right": 61,
+      "right": 65,
       "wrong": 2,
-      "missing": 6,
+      "missing": 2,
       "byCategory": {
         "grid": {
           "right": 2,
@@ -82,8 +82,8 @@
           "missing": 1
         },
         "count": {
-          "right": 11,
-          "wrong": 1,
+          "right": 12,
+          "wrong": 0,
           "missing": 0
         },
         "dimension": {
@@ -92,9 +92,9 @@
           "missing": 1
         },
         "rebar": {
-          "right": 13,
-          "wrong": 1,
-          "missing": 4
+          "right": 16,
+          "wrong": 2,
+          "missing": 0
         }
       }
     }
