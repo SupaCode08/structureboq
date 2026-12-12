@@ -88,3 +88,22 @@ test('batched rec runs once for identical boxes on distant tiles', async () => {
   assert.equal(recRuns, 1);
   assert.equal(stats.recCalls, 2);
 });
+
+test('packCrops: the line reader samples the same pixels from the packed crops as from the whole sheet, in a fraction of its size', async () => {
+  const { packCrops, cropInput } = await import('./paddleOcr.ts');
+  const W = 900, H = 700, data = new Uint8Array(W * H);
+  for (let i = 0; i < data.length; i++) data[i] = (i * 2654435761) >>> 24; // noise: any misplaced pixel shows
+  const r = { data, width: W, height: H };
+  // boxes at the sheet edges (the sampler clamps there), a turned one, and one across the full width
+  const jobs = [
+    { box: [0, 0, 120, 30], turned: false }, { box: [780, 670, 900, 700], turned: false },
+    { box: [400, 200, 430, 380], turned: true }, { box: [0, 500, 900, 530], turned: false }, { box: [37, 91, 211, 117], turned: false },
+  ];
+  const { packed, boxes } = packCrops(r, jobs.map(j => j.box));
+  jobs.forEach((j, k) => {
+    const a = cropInput(r, j.box, j.turned).input, b = cropInput(packed, boxes[k], j.turned).input;
+    assert.equal(a.length, b.length);
+    for (let i = 0; i < a.length; i++) assert.ok(Math.abs(a[i] - b[i]) < 1e-6, `job ${k} value ${i}: ${a[i]} vs ${b[i]}`);
+  });
+  assert.ok(packed.data.length < data.length / 2, `${packed.data.length} of ${data.length}`);
+});

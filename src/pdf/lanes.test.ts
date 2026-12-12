@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { laneCount, mapLanes, raceAbort, serialize } from './lanes.ts';
+import { classifyLanes, laneCount, mapLanes, paddleThreads, raceAbort, scanWorkers, serialize } from './lanes.ts';
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
@@ -71,4 +71,22 @@ test('abort: a read that fails after the abort does not become an unhandled reje
   await assert.rejects(raced, (e: Error) => e.name === 'AbortError');
   rejectRead(new Error('late')); // would crash the test run if unhandled
   await sleep(5);
+});
+
+test('a low-spec machine sorts one page at a time and never runs more Paddle threads than it has cores to spare', () => {
+  assert.equal(classifyLanes(4, 4), 1);
+  assert.equal(classifyLanes(8, undefined), 1, 'memory unknown: one');
+  assert.equal(classifyLanes(8, 8), 3);
+  // two Paddle workers at once on a scan page: threads x 2 stays under the core count
+  for (const cores of [1, 2, 4, 6, 8, 16]) assert.ok(paddleThreads(cores) >= 1 && (cores < 3 || 2 * paddleThreads(cores) < cores), `${cores} cores: ${paddleThreads(cores)}`);
+  assert.equal(paddleThreads(4), 1);
+  assert.equal(paddleThreads(16), 4);
+});
+
+test('a scan is read by two Paddle workers only where memory is 8 GB or more and a core stays free', () => {
+  assert.equal(scanWorkers(4, 4), 1);
+  assert.equal(scanWorkers(4, 8), 2, '4 cores, 8 GB: two workers, as before');
+  assert.equal(scanWorkers(16, undefined), 1, 'memory unknown: one');
+  assert.equal(scanWorkers(8, 8), 2);
+  assert.equal(scanWorkers(2, 8), 1, 'too few cores for two');
 });

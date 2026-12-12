@@ -145,7 +145,34 @@ function bilinear(r: Raster, x: number, y: number) {
   return (d[y0 * w + x0] * (1 - fx) + d[y0 * w + x1] * fx) * (1 - fy) + (d[y1 * w + x0] * (1 - fx) + d[y1 * w + x1] * fx) * fy;
 }
 
-function cropInput(r: Raster, [x0, y0, x1, y1]: number[], turned: boolean) {
+/**
+ * The crops of a page raster that line reading needs, packed into one small raster (rows of crops, each with
+ * the pixel ring the bilinear sampler reads around it), and each box moved into it: the reader sees the same
+ * pixels while a worker gets a fraction of a 300 dpi sheet (an A1 sheet is ~70 MB).
+ */
+export function packCrops(r: Raster, boxes: number[][]): { packed: Raster; boxes: number[][] } {
+  const at: { sx: number; sy: number; w: number; h: number; px: number; py: number }[] = [];
+  let x = 0, y = 0, rowH = 0;
+  for (const [x0, y0, x1, y1] of boxes) {
+    const sx = Math.floor(x0) - 1, sy = Math.floor(y0) - 1, w = Math.ceil(x1) - sx + 2, h = Math.ceil(y1) - sy + 2;
+    if (x > 0 && x + w > r.width) { y += rowH; x = 0; rowH = 0; }
+    at.push({ sx, sy, w, h, px: x, py: y });
+    x += w; rowH = Math.max(rowH, h);
+  }
+  const W = Math.max(1, ...at.map(a => a.px + a.w)), H = Math.max(1, y + rowH);
+  const data = new Uint8Array(W * H).fill(255);
+  const clampX = (v: number) => Math.max(0, Math.min(r.width - 1, v)), clampY = (v: number) => Math.max(0, Math.min(r.height - 1, v));
+  for (const a of at) for (let j = 0; j < a.h; j++) {
+    const src = clampY(a.sy + j) * r.width, dst = (a.py + j) * W + a.px;
+    for (let i = 0; i < a.w; i++) data[dst + i] = r.data[src + clampX(a.sx + i)];
+  }
+  return {
+    packed: { data, width: W, height: H },
+    boxes: boxes.map((b, k) => { const dx = at[k].px - at[k].sx, dy = at[k].py - at[k].sy; return [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy]; }),
+  };
+}
+
+export function cropInput(r: Raster, [x0, y0, x1, y1]: number[], turned: boolean) {
   const cw = Math.max(1, turned ? y1 - y0 : x1 - x0), ch = Math.max(1, turned ? x1 - x0 : y1 - y0);
   const H = 48, rawW = Math.max(16, Math.round((cw * H) / ch));
   const W = Math.ceil(rawW / 32) * 32;
@@ -246,6 +273,8 @@ export async function paddleWordsFromBoxes(
   jobs: { box: number[]; turned: boolean }[],
   st?: PaddleStats,
   maxRatio = 14,
+  /** jobs were packed (packCrops): read from r at these boxes, place the words on the page by `jobs` in a page of this size */
+  page?: { boxes: number[][]; width: number; height: number },
 ): Promise<{ words: OcrWord[]; lines: { text: string; conf: number }[] }> {
   if (!jobs.length) return { words: [], lines: [] };
   const shortIdx: number[] = [];
@@ -257,7 +286,7 @@ export async function paddleWordsFromBoxes(
     if (cw / ch < maxRatio) { shortIdx.push(i); shortJobs.push(jobs[i]); }
   }
   const t = performance.now();
-  const results = await readCrops(p, r, shortJobs);
+  const results = await readCrops(p, r, page ? shortIdx.map(i => ({ box: page.boxes[i], turned: jobs[i].turned })) : shortJobs);
   if (st) {
     st.boxes += shortJobs.length;
     st.recCalls += shortJobs.length;
@@ -271,7 +300,7 @@ export async function paddleWordsFromBoxes(
     const text = read.chars.map(c => c.ch).join('');
     const conf = Math.round(read.conf * 100);
     lines[i] = { text, conf };
-    words.push(...decodeWordsFromCrop(read, jobs[i].box, jobs[i].turned, r.width, r.height));
+    words.push(...decodeWordsFromCrop(read, jobs[i].box, jobs[i].turned, page?.width ?? r.width, page?.height ?? r.height));
   }
   if (st) st.wordsKept += words.length;
   return { words, lines };

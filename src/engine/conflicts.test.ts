@@ -147,3 +147,17 @@ test('Excel and the review history show each conflict, the value before and afte
   assert.deepEqual(e.changes.map(c => [c.field, c.from, c.to]).find(c => c[0] === 'width'), ['width', 1.2, 1.5]);
   assert.match(String(e.changes.find(c => c.field === 'conflictResolutions')!.to), /width: 1\.2 → 1\.5 \(หน้า 7\) โดย QS A: แบบขยายแผ่นล่าสุดตรงกับผัง/);
 });
+
+test('a tie size the reader inferred is never shown as read: rebar source is inferred and the member needs review', () => {
+  const m = gb(detail(8, { ...FULL, inferred_fields: ['stirrup'] }));
+  assert.equal(m.stirrupRebar, 'RB6@0.15');
+  assert.equal(m.provenance!.fieldSources!.rebar, 'inferred');
+  assert.equal(calculateMember(m, 1, SPECS).status, 'NEEDS_REVIEW');
+});
+
+test('a copy of a section read from the drawing wins over one filled by inference', () => {
+  const read = detail(8, { width_m: 0.15, depth_m: 0.35, top_rebar: '3-DB12', bottom_rebar: '2-DB12' });
+  const filled = detail(9, { width_m: 0.15, depth_m: 0.35, top_rebar: '2-DB12', bottom_rebar: '2-DB12', stirrup: 'RB6@0.15', inferred_fields: ['top_rebar', 'stirrup'] });
+  assert.equal(gb(filled, read).topRebar, gb(read, filled).topRebar);
+  assert.match(gb(filled, read).topRebar ?? '', /^3-DB12/);
+});
