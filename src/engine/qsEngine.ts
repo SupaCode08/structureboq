@@ -845,6 +845,9 @@ export function normalizeDimension(val: number, declaredUnit?: string): number {
     }
     // a value declared in metres is metres, however long (a 60 m wall is 60 m)
     if (u === 'm' || u === 'meter' || u === 'meters') return Number(val.toFixed(4));
+    // CAD drawings in imperial units ($INSUNITS 1 / 2)
+    if (u === 'in' || u === 'inch' || u === 'inches') return Number((val * 0.0254).toFixed(4));
+    if (u === 'ft' || u === 'foot' || u === 'feet') return Number((val * 0.3048).toFixed(4));
   }
 
   if (val >= 100.0) {
@@ -1729,7 +1732,7 @@ export function classifyProvenanceLevel(member: ExtractedMember, flags: ReviewFl
   if (!member.provenance) return 'UNKNOWN';
 
   const sources = Object.values(member.provenance.fieldSources || {});
-  if (flags.some(f => f.code === 'REBAR_CODE_MINIMUM' || f.code === 'REBAR_RATIO_ASSUMED' || f.code === 'FOOTING_HOOK_ASSUMED' || f.code === 'BEAM_SUPPORT_ASSUMED')) {
+  if (flags.some(f => f.code === 'REBAR_CODE_MINIMUM' || f.code === 'REBAR_RATIO_ASSUMED' || f.code === 'FOOTING_HOOK_ASSUMED' || f.code === 'BEAM_SUPPORT_ASSUMED' || f.code === 'PILE_LENGTH_ASSUMED')) {
     return 'ENGINEERING_ASSUMPTION';
   }
   if (sources.includes('assumed') || sources.includes('inferred')) return 'ENGINEERING_ASSUMPTION';
@@ -1907,7 +1910,8 @@ function calculateMemberFrom(member: ExtractedMember, idx: number, specs: Materi
 
   const wM = normalizeDimension(member.width, member.unit);
   const dM = normalizeDimension(member.depth, member.unit);
-  const lGrossM = normalizeDimension(member.length, member.length < 50 ? 'm' : member.unit);
+  // a short length beside mm/cm sizes is written in metres (L=4.00); a CAD length in inches/feet is in drawing units
+  const lGrossM = normalizeDimension(member.length, member.length < 50 && !/^(in|ft)$/i.test(member.unit || '') ? 'm' : member.unit);
 
   if (member.memberType === 'BEAM') {
     if (wM < 0.10) {
@@ -2191,7 +2195,9 @@ function calculateMemberFrom(member: ExtractedMember, idx: number, specs: Materi
     if (mLen) pileLenM = parseFloat(mLen[1]);
   }
   if (!pileLenM && pilesNos > 0) {
+    // shortcut: 6 m stands in so the pile cost is not silently 0; it is an assumption, flagged on the pile field until the drawing or a reviewer gives the length
     pileLenM = 6.0;
+    flags.push({ code: 'PILE_LENGTH_ASSUMED', severity: 'warn', field: 'pileLength', message: `ความยาวเสาเข็มไม่พบในแบบ (สเปกเข็ม/หมายเหตุ) — ใช้ค่าสมมติ ${pileLenM.toFixed(2)} ม. คิดเสาเข็ม ${pilesNos} ต้น ต้องยืนยันความยาวจริง` });
   }
 
   let pileMatCost = 0;

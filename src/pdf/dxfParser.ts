@@ -8,7 +8,18 @@
 import type { ExtractedMember, FieldSource } from '../engine/qsEngine';
 
 const TAG_DIM = /(?<count>\d+)?[-_ ]*(?<tag>(?:RB|GB|TB|TG|WB|SB|B|FC|RC|SC|C|col|beam|คาน|เสา)[\s-]*\d+[A-Za-z]?)[\s:(\[]*(?<w>\d+(?:\.\d+)?)\s*[xX*×]\s*(?<d>\d+(?:\.\d+)?)(?:\s*(?<unit>mm|cm|m))?(?:[^\d]*(?:[lLhH]=?|[lLhH]:\s*)(?<len>\d+(?:\.\d+)?))?/i;
-const UNITS: Record<number, string> = { 1: 'in', 2: 'ft', 4: 'mm', 5: 'cm', 6: 'm' };
+// $INSUNITS code -> unit name and metres per drawing unit; any other code (0 = unitless) is unknown
+const UNITS: Record<number, { name: string; m: number }> = { 1: { name: 'in', m: 0.0254 }, 2: { name: 'ft', m: 0.3048 }, 4: { name: 'mm', m: 0.001 }, 5: { name: 'cm', m: 0.01 }, 6: { name: 'm', m: 1 } };
+
+type Vertex = { x: number; y: number; bulge?: number };
+
+/** Length of a polyline side; a bulge (tan of a quarter of the arc angle) makes it an arc. */
+function sideLength(a: Vertex, b: Vertex): number {
+  const chord = Math.hypot(b.x - a.x, b.y - a.y);
+  if (!a.bulge || !chord) return chord;
+  const theta = 4 * Math.atan(Math.abs(a.bulge));
+  return chord * theta / (2 * Math.sin(theta / 2));
+}
 
 interface DxfText {
   text: string;
@@ -31,7 +42,7 @@ interface DxfLine {
 
 interface DxfPolyline {
   layer: string;
-  vertices: { x: number; y: number }[];
+  vertices: Vertex[];
   isClosed: boolean;
   length: number;
 }
@@ -114,8 +125,14 @@ export function parseDxf(content: string, fileName: string) {
   let curRotation = 0;
   let curMeasurement = 0;
   let curFlags = 0;
-  let curVertices: { x: number; y: number }[] = [];
-  let curPendingVertex: { x?: number; y?: number } = {};
+  let curVertices: Vertex[] = [];
+  let curPendingVertex: { x?: number; y?: number; bulge?: number } = {};
+  // inside a legacy POLYLINE's VERTEX run: the polyline stays open until SEQEND (or the next other entity)
+  let inVertex = false;
+  const takeVertex = () => {
+    if (curPendingVertex.x !== undefined && curPendingVertex.y !== undefined) curVertices.push({ x: curPendingVertex.x, y: curPendingVertex.y, ...(curPendingVertex.bulge ? { bulge: curPendingVertex.bulge } : {}) });
+    curPendingVertex = {};
+  };
 
   const flush = () => {
     if (!curType) return;
@@ -141,18 +158,11 @@ export function parseDxf(content: string, fileName: string) {
         });
       }
     } else if (curType === 'LWPOLYLINE' || curType === 'POLYLINE') {
-      if (curPendingVertex.x !== undefined && curPendingVertex.y !== undefined) {
-        curVertices.push({ x: curPendingVertex.x, y: curPendingVertex.y });
-        curPendingVertex = {};
-      }
-      if (curVertices.length >= 2) {
-        let totalLen = 0;
-        for (let i = 0; i + 1 < curVertices.length; i++) {
-          totalLen += Math.hypot(curVertices[i + 1].x - curVertices[i].x, curVertices[i + 1].y - curVertices[i].y);
-        }
-        if ((curFlags & 1) === 1 && curVertices.length > 2) {
-          totalLen += Math.hypot(curVertices[0].x - curVertices[curVertices.length - 1].x, curVertices[0].y - curVertices[curVertices.length - 1].y);
-        }
+      takeVertex();
+      let totalLen = 0;
+      for (let i = 0; i + 1 < curVertices.length; i++) totalLen += sideLength(curVertices[i], curVertices[i + 1]);
+      if ((curFlags & 1) === 1 && curVertices.length > 2) totalLen += sideLength(curVertices[curVertices.length - 1], curVertices[0]);
+      if (curVertices.length >= 2 && totalLen > 0) {
         polylines.push({
           layer: curLayer,
           vertices: [...curVertices],
@@ -203,6 +213,7 @@ export function parseDxf(content: string, fileName: string) {
     curFlags = 0;
     curVertices = [];
     curPendingVertex = {};
+    inVertex = false;
   };
 
   for (let i = 0; i < pairs.length; i++) {
@@ -215,20 +226,28 @@ export function parseDxf(content: string, fileName: string) {
     if (section !== 'ENTITIES') continue;
 
     if (code === 0) {
+      if (curType === 'POLYLINE' && val === 'VERTEX') { takeVertex(); inVertex = true; continue; }
+      if (curType === 'POLYLINE' && val === 'SEQEND') { flush(); continue; }
       flush();
       curType = val;
       continue;
     }
     if (!curType) continue;
 
+    if (inVertex) {
+      // a VERTEX's own layer and flags are not the polyline's
+      if (code === 10) curPendingVertex.x = Number(val);
+      else if (code === 20) curPendingVertex.y = Number(val);
+      else if (code === 42) curPendingVertex.bulge = Number(val);
+      continue;
+    }
+    if (curType === 'LWPOLYLINE' && code === 42) { curPendingVertex.bulge = Number(val); continue; }
+
     if (code === 8) {
       curLayer = val;
     } else if (code === 10) {
       if (curType === 'LWPOLYLINE') {
-        if (curPendingVertex.x !== undefined && curPendingVertex.y !== undefined) {
-          curVertices.push({ x: curPendingVertex.x, y: curPendingVertex.y });
-          curPendingVertex = {};
-        }
+        takeVertex();
         curPendingVertex.x = Number(val);
       } else {
         curX = Number(val);
@@ -263,116 +282,121 @@ export function parseDxf(content: string, fileName: string) {
   }
   flush();
 
-  const unit = UNITS[insunits] || 'm';
+  const known = UNITS[insunits];
+  const unit = known ? known.name : 'unknown';
+  // metre distances in drawing units; an unknown unit is matched as metres (as before) but nothing taken from geometry is passed off as read
+  const perM = 1 / (known ? known.m : 1);
+  const geomSource: FieldSource = known ? 'drawing' : 'inferred';
   const warnings: string[] = [];
-  if (!insunits) warnings.push('ไฟล์ DXF ไม่ระบุหน่วย ($INSUNITS = 0) — ใช้หน่วยเมตร/มิลลิเมตรตามขนาดตัวเลข');
+  if (!known) warnings.push(`ไฟล์ DXF ไม่ระบุหน่วยที่รองรับ ($INSUNITS = ${insunits}) — ไม่ทราบหน่วยของเส้น: ความยาวที่วัดจากเส้นเป็นค่าอนุมาน ต้องยืนยันหน่วยก่อนใช้`);
 
   const members: ExtractedMember[] = [];
-  const usedLines = new Set<DxfLine>();
+  const isColTag = (tag: string, layer: string) => /^(C|FC|RC|SC)/.test(tag) || tag.includes('COL') || tag.includes('เสา') || /COL/i.test(layer);
+  const tagOf = (t: DxfText) => { const m = TAG_DIM.exec(t.text); return m?.groups ? m.groups.tag.toUpperCase().replace(/\s/g, '') : ''; };
+  const colTags = new Set(texts.map(t => [tagOf(t), t.layer] as const).filter(([tag, layer]) => tag && isColTag(tag, layer)).map(([tag]) => tag));
+  const blockName = (n: string) => n.toUpperCase().replace(/\s/g, '');
+  const countedCols = new Set<string>();
+
+  /** Nearest candidate by score; another candidate of a different length scoring within `tie` makes it ambiguous. */
+  const pick = <T,>(cands: { item: T; score: number; len: number }[], tie: number) => {
+    cands.sort((x, y) => x.score - y.score);
+    const best = cands[0];
+    if (!best) return { best: undefined, rivals: [] as number[] };
+    const rivals = [...new Set(cands.filter(c => c.score - best.score < tie && Math.abs(c.len - best.len) > 0.01 * best.len).map(c => c.len))];
+    return { best, rivals };
+  };
 
   for (const t of texts) {
     const m = TAG_DIM.exec(t.text);
     if (!m?.groups) continue;
     const g = m.groups;
     const tag = g.tag.toUpperCase().replace(/\s/g, '');
-    const isCol = /^(C|FC|RC|SC)/.test(tag) || tag.includes('COL') || tag.includes('เสา') || /COL/i.test(t.layer);
+    const isCol = isColTag(tag, t.layer);
     const supW = unit === 'mm' ? 0.4 : 0.25;
 
     let resolvedLen = g.len ? Number(g.len) : 0;
     let lenSource: FieldSource = g.len ? 'drawing' : 'missing';
     let geomEvidence = '';
+    const conflicts: string[] = [];
+    const ambiguous = (what: string, lens: number[]) => conflicts.push(`${what} ใกล้ป้าย ${tag} มีหลายเส้นยาวต่างกัน (${lens.map(l => l.toFixed(2)).join(', ')} ${unit}) — ไม่เลือกเอง ต้องระบุความยาว`);
 
     // If beam length is not in text, search nearby vector geometry (LINE, LWPOLYLINE, DIMENSION)
     if (!isCol && resolvedLen === 0) {
-      // 1. Search matching LINE entities
-      let bestLine: DxfLine | null = null;
-      let minLineDist = Infinity;
-
+      // 1. LINE entities: text should sit along or near the segment; a beam layer is preferred
+      const lineCands: { item: DxfLine; score: number; len: number }[] = [];
       for (const line of dxfLines) {
-        // Priority for lines on same layer or beam layer
         const layerMatch = line.layer.toLowerCase() === t.layer.toLowerCase() ||
                            /BEAM|คาน|STRUCTURE|FRAME|S-/i.test(line.layer);
         const { dist, t: projT } = distToSegment(t.x, t.y, line.x1, line.y1, line.x2, line.y2);
-
-        // Text should be positioned along or near the line segment
-        const maxDist = layerMatch ? 3.0 : 1.5;
-        if (projT >= -0.2 && projT <= 1.2 && dist < maxDist) {
-          const score = dist - (layerMatch ? 1.0 : 0);
-          if (score < minLineDist) {
-            minLineDist = score;
-            bestLine = line;
-          }
-        }
+        const maxDist = (layerMatch ? 3.0 : 1.5) * perM;
+        if (projT >= -0.2 && projT <= 1.2 && dist < maxDist) lineCands.push({ item: line, score: dist - (layerMatch ? 1.0 * perM : 0), len: line.length });
       }
-
-      if (bestLine) {
+      const lp = pick(lineCands, 0.1 * perM);
+      if (lp.rivals.length) ambiguous('เส้น LINE', [lp.best!.len, ...lp.rivals]);
+      else if (lp.best) {
+        const bestLine = lp.best.item;
         resolvedLen = Math.round(bestLine.length * 1000) / 1000;
-        lenSource = 'drawing';
-        usedLines.add(bestLine);
+        lenSource = geomSource;
         geomEvidence = `เส้น LINE ใน CAD (${bestLine.layer}) ยาว ${resolvedLen.toFixed(2)}${unit} จาก (${bestLine.x1.toFixed(2)},${bestLine.y1.toFixed(2)}) ถึง (${bestLine.x2.toFixed(2)},${bestLine.y2.toFixed(2)})`;
       }
 
-      // 2. Search LWPOLYLINE if no LINE matched
-      if (resolvedLen === 0) {
-        let bestPoly: DxfPolyline | null = null;
-        let minPolyDist = Infinity;
-
+      // 2. Polylines if no LINE matched (side distance by chord)
+      if (resolvedLen === 0 && !conflicts.length) {
+        const polyCands: { item: DxfPolyline; score: number; len: number }[] = [];
         for (const poly of polylines) {
           const layerMatch = poly.layer.toLowerCase() === t.layer.toLowerCase() || /BEAM|คาน/i.test(poly.layer);
+          let near = Infinity;
           for (let vi = 0; vi + 1 < poly.vertices.length; vi++) {
             const v1 = poly.vertices[vi];
             const v2 = poly.vertices[vi + 1];
             const { dist, t: projT } = distToSegment(t.x, t.y, v1.x, v1.y, v2.x, v2.y);
-            const maxDist = layerMatch ? 3.0 : 1.5;
-            if (projT >= -0.2 && projT <= 1.2 && dist < maxDist) {
-              if (dist < minPolyDist) {
-                minPolyDist = dist;
-                bestPoly = poly;
-              }
-            }
+            if (projT >= -0.2 && projT <= 1.2 && dist < (layerMatch ? 3.0 : 1.5) * perM) near = Math.min(near, dist);
           }
+          if (near < Infinity) polyCands.push({ item: poly, score: near, len: poly.length });
         }
-
-        if (bestPoly) {
-          resolvedLen = Math.round(bestPoly.length * 1000) / 1000;
-          lenSource = 'drawing';
-          geomEvidence = `โพลีไลน์ LWPOLYLINE ใน CAD (${bestPoly.layer}) ยาว ${resolvedLen.toFixed(2)}${unit}`;
+        const pp = pick(polyCands, 0.1 * perM);
+        if (pp.rivals.length) ambiguous('โพลีไลน์', [pp.best!.len, ...pp.rivals]);
+        else if (pp.best) {
+          resolvedLen = Math.round(pp.best.item.length * 1000) / 1000;
+          lenSource = geomSource;
+          geomEvidence = `โพลีไลน์ใน CAD (${pp.best.item.layer}) ยาว ${resolvedLen.toFixed(2)}${unit}`;
         }
       }
 
-      // 3. Search DIMENSION code 42 if still not resolved
-      if (resolvedLen === 0) {
-        for (const dim of dimensions) {
-          if (dim.measurement > 0) {
-            const d = Math.hypot(t.x - dim.x, t.y - dim.y);
-            if (d < 3.5) {
-              resolvedLen = Math.round(dim.measurement * 1000) / 1000;
-              lenSource = 'drawing';
-              geomEvidence = `มิติ DIMENSION ใน CAD (${dim.layer}) วัดได้ ${resolvedLen.toFixed(2)}${unit}`;
-              break;
-            }
-          }
+      // 3. DIMENSION measurement (code 42): the nearest one, not the first in the file
+      if (resolvedLen === 0 && !conflicts.length) {
+        const dimCands = dimensions.filter(d => d.measurement > 0)
+          .map(d => ({ item: d, score: Math.hypot(t.x - d.x, t.y - d.y), len: d.measurement }))
+          .filter(c => c.score < 3.5 * perM);
+        const dp = pick(dimCands, 0.1 * perM);
+        if (dp.rivals.length) ambiguous('มิติ DIMENSION', [dp.best!.len, ...dp.rivals]);
+        else if (dp.best) {
+          resolvedLen = Math.round(dp.best.item.measurement * 1000) / 1000;
+          lenSource = geomSource;
+          geomEvidence = `มิติ DIMENSION ใน CAD (${dp.best.item.layer}) วัดได้ ${resolvedLen.toFixed(2)}${unit}`;
         }
       }
     }
 
-    // Determine count: if not in text, count matching INSERT blocks (especially for columns)
+    // Count: if not in text, count this column tag's INSERT blocks (by block name; once per tag, not per label)
     let resolvedCount = g.count ? Number(g.count) : 1;
     let countSource: FieldSource = g.count ? 'drawing' : 'missing';
     let countEvidence = '';
 
     if (!g.count && isCol) {
-      // Look for INSERT blocks matching the column tag or layer
-      const matchingInserts = inserts.filter(ins => {
-        const nameMatch = ins.name.toUpperCase() === tag || ins.name.toUpperCase().includes(tag);
-        const layerMatch = ins.layer.toLowerCase() === t.layer.toLowerCase() || /COL|เสา/i.test(ins.layer);
-        return nameMatch || (layerMatch && !ins.name.toUpperCase().startsWith('B'));
-      });
-
+      let matchingInserts = inserts.filter(ins => blockName(ins.name) === tag);
+      let how = 'ชื่อบล็อก';
+      // no block named after any column tag: blocks on a column layer belong to the tag only when it is the drawing's one column tag
+      if (!matchingInserts.length && colTags.size === 1 && !inserts.some(ins => colTags.has(blockName(ins.name)))) {
+        matchingInserts = inserts.filter(ins => (ins.layer.toLowerCase() === t.layer.toLowerCase() || /COL|เสา/i.test(ins.layer)) && !blockName(ins.name).startsWith('B'));
+        how = 'เลเยอร์ (บล็อกไม่ได้ตั้งชื่อตามเสา)';
+      }
       if (matchingInserts.length > 0) {
+        if (countedCols.has(tag)) continue; // the same tag's blocks were counted at its first label
+        countedCols.add(tag);
         resolvedCount = matchingInserts.length;
-        countSource = 'drawing';
-        countEvidence = `พบ ${resolvedCount} ตำแหน่งบล็อก INSERT (${tag}) บนเลเยอร์ ${t.layer}`;
+        countSource = how === 'ชื่อบล็อก' ? 'drawing' : 'inferred';
+        countEvidence = `พบ ${resolvedCount} ตำแหน่งบล็อก INSERT (${tag}) ตาม${how}`;
       }
     }
 
@@ -417,7 +441,7 @@ export function parseDxf(content: string, fileName: string) {
       depth: Number(g.d),
       length: resolvedLen,
       count: resolvedCount,
-      unit: g.unit || unit,
+      unit: g.unit || (known ? unit : ''),
       gridLocation: `CAD-${t.layer}`,
       level: 'Story 1',
       sourceFile: fileName,
@@ -429,7 +453,7 @@ export function parseDxf(content: string, fileName: string) {
         evidence: evidenceList,
         fieldSources: fs,
         confidence: resolvedLen > 0 ? 0.9 : 0.7,
-        conflicts: [],
+        conflicts,
       },
     });
   }
