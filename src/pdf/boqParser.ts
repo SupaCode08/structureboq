@@ -31,6 +31,8 @@ export interface BoqDocument {
   lines: BoqLine[];
   legacyFontPages: number[];
   warnings: string[];
+  /** each "รวม…" row of a priced sheet against the lines read above it (a line not read shows as a total short) */
+  totalChecks?: { page: number; label: string; stated: number; read: number; ok: boolean }[];
 }
 
 const NUM = /^-?\d{1,3}(?:,\d{3})*(?:\.\d+)?$|^-?\d+(?:\.\d+)?$/;
@@ -150,7 +152,11 @@ function clusterRows(items: TextItem[], tol = 3.5): TextItem[][] {
 }
 
 export function parseBoqPages(pages: PageText[], fileName: string): BoqDocument {
-  const out: BoqDocument = { fileName, variants: [], lines: [], legacyFontPages: [], warnings: [] };
+  const out: BoqDocument = { fileName, variants: [], lines: [], legacyFontPages: [], warnings: [], totalChecks: [] };
+  // money of the lines read so far, and its value at each total row: a total sums the lines since any earlier total (nested totals)
+  let cum = 0;
+  const bounds = [0];
+  const near = (a: number, b: number) => Math.abs(a - b) <= Math.max(1, 0.0005 * Math.abs(b));
   const corrected: string[] = [];
   const mismatched: string[] = [];
   for (const pg of pages) {
@@ -206,6 +212,13 @@ export function parseBoqPages(pages: PageText[], fileName: string): BoqDocument 
         if (unit === 'กก.' && /^\d*\s*dia\.?\s*\d{1,2}\s*มม/.test(desc) && !materialCtx) desc = `เหล็ก ${desc.replace(/^\d+\s*/, '')}`;
       }
       if (!desc && qty === null) continue;
+      if (qty === null && /^รวม/.test(desc) && money.some(m => m !== null)) {
+        const stated = [...money].reverse().find(m => m !== null)!;
+        const read = bounds.map(b => cum - b).find(v => near(v, stated)) ?? cum - bounds[bounds.length - 1];
+        out.totalChecks!.push({ page: pg.page, label: desc, stated, read: Number(read.toFixed(2)), ok: near(read, stated) });
+        bounds.push(cum);
+        continue;
+      }
       if (itemNo && ITEM_NO.test(itemNo) && qty === null && (desc.includes('หมวด') || !unit)) {
         if (desc.includes('หมวด')) section = `${itemNo} ${desc}`;
         materialCtx = '';
@@ -216,6 +229,7 @@ export function parseBoqPages(pages: PageText[], fileName: string): BoqDocument 
       if (qty === null) continue;
       const used = [...descParts, ...qtyParts, ...unitParts];
       const description = ctx ? `${ctx} ${desc}`.trim() : desc;
+      cum += money[4] ?? (money[1] ?? 0) + (money[3] ?? 0);
       const chk = checkQuantity(qty, money);
       const where = `${itemNo || description.slice(0, 30)} น.${pg.page}`;
       if (chk.check === 'corrected') {
@@ -234,6 +248,10 @@ export function parseBoqPages(pages: PageText[], fileName: string): BoqDocument 
     }
   }
   if (!out.lines.length) out.warnings.push("ไม่พบตาราง ปร.4 ที่อ่านได้ (ต้องมีหัวตาราง 'รายการ / จำนวน / หน่วย')");
+  const baht = (v: number) => v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const off = out.totalChecks!.filter(t => !t.ok);
+  if (off.length) out.warnings.push(`ยอดที่อ่านได้ไม่ตรงยอดรวมในแบบ ${off.length} จุด — มีรายการที่อ่านไม่ได้หรืออ่านผิด ตรวจต้นฉบับ: ${off.map(t => `${t.label} น.${t.page}: แบบ ${baht(t.stated)} อ่านได้ ${baht(t.read)}`).join('; ')}`);
+  else if (out.totalChecks!.length) out.warnings.push(`ยอดรวมในแบบตรงกับรายการที่อ่านได้ทั้ง ${out.totalChecks!.length} จุด`);
   if (corrected.length) out.warnings.push(`แก้ปริมาณตามผลคูณราคา (ค่าวัสดุและค่าแรงให้ปริมาณเดียวกัน) ${corrected.length} บรรทัด: ${corrected.join('; ')}`);
   if (mismatched.length) out.warnings.push(`ปริมาณไม่ตรงผลคูณราคา × ปริมาณ ${mismatched.length} บรรทัด — ใช้ค่าที่อ่านได้ ตรวจต้นฉบับ: ${mismatched.join('; ')}`);
   if (out.legacyFontPages.length) out.warnings.push(`ถอดรหัสฟอนต์ไทยแบบเก่า (legacy Thai font) แล้ว ${out.legacyFontPages.length} หน้า`);

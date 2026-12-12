@@ -54,3 +54,33 @@ test('BOQ check: one pair agreeing means the quantity is right (the other price 
   assert.equal(doc.lines[0].quantity, 11.6);
   assert.equal(doc.lines[0].quantityCheck, 'ok');
 });
+
+test('BOQ totals: each "รวม" row is checked against the lines read above it, nested totals included', () => {
+  const doc = parseBoqPages([page([
+    row(30, '1.1', 'งานขุดดินฐานราก', '10.00', 'ลบ.ม.', '-', '-', '150.00', '1,500.00', '1,500.00'),
+    row(40, '1.2', 'คอนกรีตฐานราก', '2.00', 'ลบ.ม.', '2,000.00', '4,000.00', '500.00', '1,000.00', '5,000.00'),
+    row(50, '', 'รวมหมวดที่ 1', '', '', '', '', '', '', '6,500.00'),
+    row(60, '2.1', 'ไม้แบบ', '10.00', 'ตร.ม.', '300.00', '3,000.00', '100.00', '1,000.00', '4,000.00'),
+    row(70, '', 'รวมหมวดที่ 2', '', '', '', '', '', '', '4,000.00'),
+    row(80, '', 'รวมค่างานโครงสร้างทั้งหมด', '', '', '', '', '', '', '10,500.00'),
+  ])], 'a.pdf');
+  assert.deepEqual(doc.totalChecks?.map(t => [t.stated, t.read, t.ok]), [[6500, 6500, true], [4000, 4000, true], [10500, 10500, true]]);
+  assert.ok(!doc.warnings.some(w => /ไม่ตรงยอดรวม/.test(w)));
+});
+
+test('BOQ totals: a line the reader missed shows as a total that does not add up', () => {
+  const doc = parseBoqPages([page([
+    row(30, '1.1', 'งานขุดดินฐานราก', '10.00', 'ลบ.ม.', '-', '-', '150.00', '1,500.00', '1,500.00'),
+    // quantity unreadable: the line is dropped, its 5,000 is missing from the sum
+    row(40, '1.2', 'คอนกรีตฐานราก', '', 'ลบ.ม.', '2,000.00', '4,000.00', '500.00', '1,000.00', '5,000.00'),
+    row(50, '', 'รวมหมวดที่ 1', '', '', '', '', '', '', '6,500.00'),
+  ])], 'a.pdf');
+  const t = doc.totalChecks![0];
+  assert.deepEqual([t.stated, t.read, t.ok, t.page], [6500, 1500, false, 3]);
+  assert.ok(doc.warnings.some(w => /ไม่ตรงยอดรวม/.test(w) && /รวมหมวดที่ 1/.test(w) && /6,500/.test(w) && /1,500/.test(w)));
+});
+
+test('BOQ totals: a sheet without prices has nothing to check', () => {
+  const doc = parseBoqPages([page([row(30, '1.1', 'งานขุดดินฐานราก', '10.00', 'ลบ.ม.'), row(50, '', 'รวม', '', '')])], 'q.pdf');
+  assert.equal(doc.totalChecks?.length ?? 0, 0);
+});
