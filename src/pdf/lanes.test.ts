@@ -83,8 +83,9 @@ test('a low-spec machine sorts one page at a time and never runs more Paddle thr
   assert.equal(paddleThreads(16), 4);
 });
 
-test('a scan is read by one Paddle worker (one copy of it) unless the machine fits two OCR lanes', () => {
+test('a scan is read by two Paddle workers only where memory is 8 GB or more and a core stays free', () => {
   assert.equal(scanWorkers(4, 4), 1);
+  assert.equal(scanWorkers(4, 8), 2, '4 cores, 8 GB: two workers, as before');
   assert.equal(scanWorkers(16, undefined), 1, 'memory unknown: one');
   assert.equal(scanWorkers(8, 8), 2);
   assert.equal(scanWorkers(2, 8), 1, 'too few cores for two');

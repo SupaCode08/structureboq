@@ -84,3 +84,12 @@ test('BOQ totals: a sheet without prices has nothing to check', () => {
   const doc = parseBoqPages([page([row(30, '1.1', 'งานขุดดินฐานราก', '10.00', 'ลบ.ม.'), row(50, '', 'รวม', '', '')])], 'q.pdf');
   assert.equal(doc.totalChecks?.length ?? 0, 0);
 });
+
+test('BOQ totals: a lump-sum line with only its total filled (blank cells, no "-") still adds up', () => {
+  const doc = parseBoqPages([page([
+    row(30, '1.1', 'งานขุดดินฐานราก', '10.00', 'ลบ.ม.', '-', '-', '150.00', '1,500.00', '1,500.00'),
+    row(40, '1.2', 'ค่าขนส่ง', '1.00', 'เหมา', '', '', '', '', '3,000.00'),
+    row(50, '', 'รวมหมวดที่ 1', '', '', '', '', '', '', '4,500.00'),
+  ])], 'a.pdf');
+  assert.deepEqual(doc.totalChecks?.map(t => [t.stated, t.read, t.ok]), [[4500, 4500, true]]);
+});

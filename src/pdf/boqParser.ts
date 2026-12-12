@@ -229,7 +229,8 @@ export function parseBoqPages(pages: PageText[], fileName: string): BoqDocument 
       if (qty === null) continue;
       const used = [...descParts, ...qtyParts, ...unitParts];
       const description = ctx ? `${ctx} ${desc}`.trim() : desc;
-      cum += money[4] ?? (money[1] ?? 0) + (money[3] ?? 0);
+      // 5 money cells: the total; 4: material + labour amounts; fewer (blank cells, not "-"): the last one is the amount
+      cum += money[4] ?? (money.length >= 4 ? (money[1] ?? 0) + (money[3] ?? 0) : money[money.length - 1] ?? 0);
       const chk = checkQuantity(qty, money);
       const where = `${itemNo || description.slice(0, 30)} น.${pg.page}`;
       if (chk.check === 'corrected') {

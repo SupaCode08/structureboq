@@ -26,9 +26,10 @@ export function classifyLanes(cores: number | undefined, deviceMemoryGB: number 
 }
 
 /** Paddle workers on a scan without WebGPU: two (flat and turned at once) each get their own copy of the
- * scan (up to ~60 MB), so two only where two OCR lanes fit; otherwise one worker reads both sides in turn. */
+ * scan (up to ~60 MB) and one core each (no threads without cross-origin isolation), so two where memory
+ * is 8 GB or more (Chrome reports at most 8) and a core stays free; otherwise one reads both sides in turn. */
 export function scanWorkers(cores: number | undefined, deviceMemoryGB: number | undefined): number {
-  return laneCount(cores, deviceMemoryGB) > 1 && (cores || 2) >= 3 ? 2 : 1;
+  return deviceMemoryGB !== undefined && deviceMemoryGB >= 8 && (cores || 2) >= 3 ? 2 : 1;
 }
 
 /** WASM threads per Paddle worker: two workers share the cores and one core stays free for the page, so the UI never stalls. */
