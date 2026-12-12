@@ -8,6 +8,16 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+    <script>
+      // threads for the WASM OCR need cross-origin isolation; where the host sends no COOP/COEP, a service
+      // worker adds them (one reload on the first visit; a browser that still is not isolated is not reloaded again)
+      if (!window.crossOriginIsolated && window.isSecureContext && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.register('%BASE_URL%coi-sw.js', { scope: '%BASE_URL%' })
+          .then(() => navigator.serviceWorker.ready)
+          .then(() => { if (!navigator.serviceWorker.controller && !sessionStorage.getItem('coi-reload')) { sessionStorage.setItem('coi-reload', '1'); location.reload(); } })
+          .catch(() => {});
+      }
+    </script>
   </head>
   <body class="antialiased">
     <div id="root"></div>
