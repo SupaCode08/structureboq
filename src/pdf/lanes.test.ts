@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyLanes, laneCount, mapLanes, paddleThreads, raceAbort, serialize } from './lanes.ts';
+import { classifyLanes, laneCount, mapLanes, paddleThreads, raceAbort, scanWorkers, serialize } from './lanes.ts';
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
@@ -81,4 +81,11 @@ test('a low-spec machine sorts one page at a time and never runs more Paddle thr
   for (const cores of [1, 2, 4, 6, 8, 16]) assert.ok(paddleThreads(cores) >= 1 && (cores < 3 || 2 * paddleThreads(cores) < cores), `${cores} cores: ${paddleThreads(cores)}`);
   assert.equal(paddleThreads(4), 1);
   assert.equal(paddleThreads(16), 4);
+});
+
+test('a scan is read by one Paddle worker (one copy of it) unless the machine fits two OCR lanes', () => {
+  assert.equal(scanWorkers(4, 4), 1);
+  assert.equal(scanWorkers(16, undefined), 1, 'memory unknown: one');
+  assert.equal(scanWorkers(8, 8), 2);
+  assert.equal(scanWorkers(2, 8), 1, 'too few cores for two');
 });

@@ -26,7 +26,7 @@ import { titleBlockStrokes, titleBlockVerdict, sheetCodeVerdict, rightColumnRule
 import { vectorTextLines, mergeVectorOcr, filterTitleBlockBoilerplate } from './labelOcr';
 import { imageBoxesOnPage, imageGray } from './imageBoxes';
 import type { OcrWord, PageOcr, PageText } from './types';
-import { classifyLanes, laneCount, mapLanes, raceAbort, serialize } from './lanes';
+import { classifyLanes, laneCount, mapLanes, raceAbort, scanWorkers, serialize } from './lanes';
 import { packCrops } from './paddleOcr';
 import { cachedRead, cacheWrite, indexedDbStore, pageCacheKey, type CachedOcr, type PageCacheStore } from './pageCache';
 import { OCR_ID } from './ocrIdentity';
@@ -843,7 +843,7 @@ export async function readScan(
   }
 
   // Fallback: WASM 2-worker parallel baseline
-  const n = typeof navigator !== 'undefined' ? Math.max(1, Math.min(2, (navigator.hardwareConcurrency || 2) - 1)) : 1;
+  const n = typeof navigator !== 'undefined' ? scanWorkers(navigator.hardwareConcurrency, (navigator as any).deviceMemory) : 1;
   if (n < 2) {
     const res = await readBand(0, r, 'both', onStats, false, abortSignal);
     return res.words;
