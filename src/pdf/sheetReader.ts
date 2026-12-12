@@ -1943,7 +1943,8 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
       const nothingRead = [sec.width_m, sec.depth_m, sec.thickness_m, sec.plan_w_m, sec.top_rebar, sec.bottom_rebar, sec.main_rebar, sec.stirrup].every(v => v == null);
       if (nothingRead && parts.every(q => (tagSeen.get(q.tag) ?? 0) < 2)) continue;
       const prev = sections.find(s => s.tag === sec.tag && s.variant === sec.variant);
-      const score = (s: SectionDef) => [s.width_m, s.depth_m, s.thickness_m, s.top_rebar, s.plan_w_m].filter(v => v != null).length;
+      // bars count too: a footing's mesh is its bottom bars, so the drawing's own title beats a copy of the tag in a list
+      const score = (s: SectionDef) => [s.width_m, s.depth_m, s.thickness_m, s.top_rebar, s.plan_w_m, s.bottom_rebar, s.main_rebar].filter(v => v != null).length;
       if (!prev) sections.push(sec);
       else if (score(sec) > score(prev)) sections[sections.indexOf(prev)] = sec;
     }

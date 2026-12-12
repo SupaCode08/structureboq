@@ -384,3 +384,11 @@ test('a tie read as "@0.15" with no size takes the set\'s one tie size, flagged 
   const mixed = read(['RB6@0.20', 'RB9@0.10', '@0.15']).find(s => s.tag === 'B3')!;
   assert.equal(mixed.stirrup ?? null, null);
 });
+
+test('a footing tag listed again in the title block does not displace the drawing title that carries the mesh', () => {
+  // F5 listed in the title block (read first, nothing beside it) and under its own section with "5+5ø12มม." above
+  const p = page(1, [word('F5', 0.9, 0.81), word('F5', 0.615, 0.875), word('5+5', 0.70, 0.62, 0.012), word('ø12มม', 0.717, 0.62, 0.018)]);
+  const f5 = readSheets([p]).readings.flatMap(r => r.sections).filter(s => s.tag === 'F5');
+  assert.equal(f5.length, 1);
+  assert.equal(f5[0].bottom_rebar, '5+5-DB12');
+});
