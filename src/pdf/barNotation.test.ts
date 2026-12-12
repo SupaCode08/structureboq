@@ -255,3 +255,10 @@ test('spacing: OCR noise around the spacing is read through', () => {
   assert.equal(read('1:100'), null);
   assert.equal(read('RB6mm.'), null);
 });
+
+test('a length with a decimal point is not a bar group ("3.25", "4. 2 5", "2.20 ม.")', () => {
+  for (const t of ['3.25', '3.10', '2.20', '4.ø25', '7,20']) assert.equal(parseBarNote(t), null, t);
+  const w = (text: string, x0: number) => ({ text, x0, x1: x0 + 6 * text.length, y0: 0, y1: 10 });
+  assert.equal(barPhrases([w('4.', 0), w('2', 16), w('5', 26)]).length, 0);
+  assert.deepEqual(parseBarNote('4ø25'), { kind: 'count', n: 4, grade: null, dia: 25 });
+});

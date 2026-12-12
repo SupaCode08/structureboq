@@ -160,7 +160,8 @@ function parseStrict(text: string): BarNote | null {
     if (dia && s >= 0.05 && s <= 0.4) return { kind: 'spacing', grade: null, dia, s: untruncate(m[3], s) };
   }
   m = t.match(/^(\d)([^\d\s]{1,2})(1[0256]|19|20|25|28|32)\d?$/);
-  if (m && Number(m[1]) >= 2 && !/^[XB]$/.test(m[2])) return { kind: 'count', n: Number(m[1]), grade: null, dia: Number(m[3]) };
+  // a "." or "," there is a decimal point, not a misread ø: "3.25", "2.20 ม." are lengths
+  if (m && Number(m[1]) >= 2 && !/^[XB]$/.test(m[2]) && !/[.,]/.test(m[2])) return { kind: 'count', n: Number(m[1]), grade: null, dia: Number(m[3]) };
   return null;
 }
 
