@@ -1,7 +1,7 @@
 import React from 'react';
-import { FileSpreadsheet, Printer, Sliders, Percent, Calculator, Save, MapPin } from 'lucide-react';
+import { FileSpreadsheet, Printer, Sliders, Percent, Save, MapPin } from 'lucide-react';
 
-export type AppTab = 'import' | 'review' | 'quantities' | 'boq' | 'manual';
+export type AppTab = 'import' | 'review' | 'quantities' | 'boq';
 
 interface HeaderProps {
   activeTab: AppTab;
@@ -78,9 +78,6 @@ export const Header: React.FC<HeaderProps> = ({
 
         {/* Quiet Tools + Single Primary Export CTA */}
         <div className="ml-auto flex items-center gap-1">
-          <button className={`${tool} ${activeTab === 'manual' ? toolOn : ''}`} onClick={() => setActiveTab('manual')} title="คำนวณเอง">
-            <Calculator className="w-4 h-4" /><span className="hidden xl:inline">คำนวณเอง</span>
-          </button>
           <button className={tool} onClick={onOpenMaterialSpecs} title="สเปกวัสดุและราคา">
             <Sliders className="w-4 h-4" /><span className="hidden xl:inline">สเปก/ราคา</span>
           </button>

@@ -24,6 +24,6 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  // one-off investigation scripts (scripts/test_*, check_*, inspect_*) import reader internals; not part of the build
-  "exclude": ["node_modules", "dist", "scripts/test_*.ts", "scripts/check_*.ts", "scripts/inspect_*.ts"]
+  // offline OCR investigation/benchmark scripts (scripts/*, tools/*) are not part of the Lite browser build
+  "exclude": ["node_modules", "dist", "scripts", "tools"]
 }

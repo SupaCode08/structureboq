@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { Maximize2, Minimize2, ZoomIn, ZoomOut, Scan, Crosshair } from 'lucide-react';
 import { calibrateGridPairDistance, detectBubblesInCrop, shiftPageGrid, snapToDrawnLine, type PageGrid } from '../engine/projectTools';
 
-export type GridMode = 'off' | 'view' | 'edit' | 'calibrate' | 'crop';
+export type GridMode = 'off' | 'view' | 'edit' | 'calibrate' | 'crop' | 'ocr_crop';
 
 export type Box = [number, number, number, number]; // x0, y0, x1, y1 as page fractions
 
@@ -35,6 +35,8 @@ interface PdfViewerProps {
   onGridCalibrated?: (next: PageGrid, axis: 'x' | 'y') => void;
   /** Called when user drags a marquee over a row/column of grid bubbles in 'crop' mode */
   onBubbleCrop?: (axis: 'x' | 'y', positions: number[], onDrawnLine: boolean[]) => void;
+  /** Called when user drags a marquee over a scanned section table/label in 'ocr_crop' mode */
+  onOcrCrop?: (box: [number, number, number, number], img: HTMLImageElement) => void;
 }
 
 interface View { s: number; tx: number; ty: number }
@@ -63,7 +65,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = props => {
 };
 
 const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () => void }> = ({
-  page, pageUrl, overlays = [], focusBox, height = 520, toolbarLeft, onPickPoint, grid, gridMode = 'view', onGridChange, onGridCalibrated, onBubbleCrop, full, onToggleFull,
+  page, pageUrl, overlays = [], focusBox, height = 520, toolbarLeft, onPickPoint, grid, gridMode = 'view', onGridChange, onGridCalibrated, onBubbleCrop, onOcrCrop, full, onToggleFull,
 }) => {
   const wrap = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
@@ -304,11 +306,11 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
       </div>
       <div
         ref={wrap}
-        className={`relative overflow-hidden bg-slate-200 select-none touch-none ${onPickPoint || gridMode === 'crop' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'} ${fillHeight ? 'flex-1 min-h-0' : ''}`}
+        className={`relative overflow-hidden bg-slate-200 select-none touch-none ${onPickPoint || gridMode === 'crop' || gridMode === 'ocr_crop' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'} ${fillHeight ? 'flex-1 min-h-0' : ''}`}
         style={{ height: fillHeight ? undefined : height }}
         onPointerDown={e => {
           (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-          if (gridMode === 'crop' && onBubbleCrop && wrap.current && pw > 0 && ph > 0) {
+          if (((gridMode === 'crop' && onBubbleCrop) || (gridMode === 'ocr_crop' && onOcrCrop)) && wrap.current && pw > 0 && ph > 0) {
             const rect = wrap.current.getBoundingClientRect();
             const nx = Math.max(0, Math.min(1, (e.clientX - rect.left - view.tx) / pw));
             const ny = Math.max(0, Math.min(1, (e.clientY - rect.top - view.ty) / ph));
@@ -352,6 +354,10 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
             const by0 = Math.min(cropBox.y0, cropBox.y1);
             const by1 = Math.max(cropBox.y0, cropBox.y1);
             setCropBox(null);
+            if (gridMode === 'ocr_crop' && onOcrCrop && imgRef.current && bx1 - bx0 > 0.01 && by1 - by0 > 0.01) {
+              onOcrCrop([bx0, by0, bx1, by1], imgRef.current);
+              return;
+            }
             if (onBubbleCrop && bx1 - bx0 > 0.015 && by1 - by0 > 0.015) void readBubbles(bx0, by0, bx1, by1);
             return;
           }
@@ -387,14 +393,15 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
               const bx1 = Math.max(cropBox.x0, cropBox.x1);
               const by0 = Math.min(cropBox.y0, cropBox.y1);
               const by1 = Math.max(cropBox.y0, cropBox.y1);
+              const isOcr = gridMode === 'ocr_crop';
               const isX = (bx1 - bx0) * pw >= (by1 - by0) * ph;
               return (
                 <div
-                  className="absolute z-40 pointer-events-none border-2 border-dashed border-cyan-500 bg-cyan-400/15"
+                  className={`absolute z-40 pointer-events-none border-2 border-dashed ${isOcr ? 'border-indigo-600 bg-indigo-500/15' : 'border-cyan-500 bg-cyan-400/15'}`}
                   style={{ left: `${bx0 * 100}%`, top: `${by0 * 100}%`, width: `${(bx1 - bx0) * 100}%`, height: `${(by1 - by0) * 100}%` }}
                 >
-                  <span className="absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-cyan-600 text-white text-[10px] font-semibold whitespace-nowrap">
-                    {isX ? 'แถวบับเบิลแกน X (เส้นตั้ง)' : 'แถวบับเบิลแกน Y (เส้นนอน)'}
+                  <span className={`absolute -top-5 left-0 px-1.5 py-0.5 rounded text-white text-[10px] font-semibold whitespace-nowrap ${isOcr ? 'bg-indigo-600' : 'bg-cyan-600'}`}>
+                    {isOcr ? 'กรอบอ่าน OCR เฉพาะจุด' : isX ? 'แถวบับเบิลแกน X (เส้นตั้ง)' : 'แถวบับเบิลแกน Y (เส้นนอน)'}
                   </span>
                 </div>
               );

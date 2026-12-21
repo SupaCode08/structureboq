@@ -4,7 +4,7 @@
  */
 import React, { useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
-import type { PdfDoc } from '../pdf/browserPipeline';
+import type { PdfDoc } from '../pdf/litePipeline';
 import { canProcess, deselectAll, invert, recallSelection, rememberSelection, selectAll, selectOnly, selectionFor, toggle, type PageSelection } from '../pdf/pageSelection';
 
 const THUMB_W = 150;
@@ -116,7 +116,7 @@ export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onRea
     setSorted({}); setSortDone(false);
     (async () => {
       try {
-        const { loadPdf } = await import('../pdf/browserPipeline');
+        const { loadPdf, classifyPagesFast } = await import('../pdf/litePipeline');
         opened = await loadPdf(await file.arrayBuffer());
         if (!live.current || ac.signal.aborted) { void opened.destroy(); return; }
         setDoc(opened);
@@ -125,41 +125,18 @@ export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onRea
         setRestored(!!before);
         setSel(prev => selectionFor(prev, fileHash, opened!.numPages, before));
 
-        (async () => {
-          try {
-            const { classifyPages, warmOcrEngines } = await import('../pdf/browserPipeline');
-            const { toPageText } = await import('../pdf/pdfText');
-            const { parseBoqPages } = await import('../pdf/boqParser');
-            const all = Array.from({ length: opened!.numPages }, (_, i) => i + 1);
-            const texts: ReturnType<typeof toPageText>[] = [];
-            for (const p of all) {
-              if (!live.current || ac.signal.aborted) return;
-              const pg = await opened!.getPage(p);
-              texts.push(toPageText(p, pg.getViewport({ scale: 1 }), await pg.getTextContent() as any));
-            }
-            // ปร.4 pages are BOQ, not drawings: the automatic mode never reads them as sheets, so they are not sorted here either
-            const boq = new Set(parseBoqPages(texts, file.name).lines.map(l => l.page));
-            if (live.current && !ac.signal.aborted && boq.size) setSorted(prev => ({ ...prev, ...Object.fromEntries([...boq].map(p => [p, { sheetId: 'BOQ', skip: true, reason: 'หน้า BOQ ปร.4 (อ่านจากข้อความ ไม่ใช่แบบ)' }])) }));
-            const results = await classifyPages(
-              opened!,
-              all.filter(p => !boq.has(p)),
-              opened!.numPages,
-              p => texts[p - 1],
-              (_done, _total, page, cls) => {
-                if (live.current && !ac.signal.aborted) {
-                  setSorted(prev => ({ ...prev, [page]: { sheetId: cls.sheetId, skip: cls.skip, reason: cls.reason } }));
-                }
-              },
-              ac.signal,
-            );
+        void classifyPagesFast(
+          opened!,
+          file.name,
+          (page, cls) => {
             if (live.current && !ac.signal.aborted) {
-              setSortDone(true);
-              void warmOcrEngines(opened!, results.filter(r => !r.cls.skip && r.cls.sheetId).map(r => r.page), ac.signal);
+              setSorted(prev => ({ ...prev, [page]: { sheetId: cls.sheetId, skip: cls.skip, reason: cls.reason } }));
             }
-          } catch {
-            if (live.current && !ac.signal.aborted) setSortDone(true);
-          }
-        })();
+          },
+          ac.signal,
+        ).finally(() => {
+          if (live.current && !ac.signal.aborted) setSortDone(true);
+        });
       } catch (e) {
         if (live.current && !ac.signal.aborted) setError('เปิด PDF ไม่ได้: ' + (e as Error).message);
       }
