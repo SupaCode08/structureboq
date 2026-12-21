@@ -92,19 +92,89 @@ export function classifyPageTextFast(pt: PageText, isBoqPage: boolean): FastPage
   if (isBoqPage) return { page: pt.page, sheetId: 'BOQ', skip: true, reason: 'หน้า BOQ ปร.4' };
   const full = pt.items.map(i => i.str).join(' ');
   if (full.trim().length < 12) {
-    return { page: pt.page, skip: false, reason: 'หน้าสแกน (ไม่มี text layer — เลือกเองได้)' };
+    return { page: pt.page, skip: false, reason: 'หน้าสแกน (ไม่มี text layer)' };
   }
-  const sCode = full.match(STRUCT_CODE_RE)?.[0]?.toUpperCase().replace(/\s+/g, '');
-  if (sCode) return { page: pt.page, sheetId: sCode, skip: false };
-  if (STRUCT_KW_RE.test(full)) return { page: pt.page, sheetId: 'โครงสร้าง', skip: false };
-  const aCode = full.match(SKIP_CODE_RE)?.[0]?.toUpperCase().replace(/\s+/g, '');
-  if (aCode || SKIP_KW_RE.test(full)) {
-    return { page: pt.page, sheetId: aCode, skip: true, reason: 'ไม่ใช่แผ่นโครงสร้าง' };
-  }
-  return { page: pt.page, skip: false, reason: 'ไม่ระบุรหัสแผ่น' };
+  return classifySheetCodeText(pt.page, full);
 }
 
-/** Instant (<50ms for 30 pages) vector-text page classification for PageSelector. */
+/** Pure sheet-code classifier shared by vector text & fast corner-strip OCR. */
+export function classifySheetCodeText(page: number, text: string): FastPageClass {
+  const sCode = text.match(STRUCT_CODE_RE)?.[0]?.toUpperCase().replace(/\s+/g, '');
+  if (sCode) return { page, sheetId: sCode, skip: false };
+  if (STRUCT_KW_RE.test(text)) return { page, sheetId: 'โครงสร้าง', skip: false };
+  const aCode = text.match(SKIP_CODE_RE)?.[0]?.toUpperCase().replace(/\s+/g, '');
+  if (aCode || SKIP_KW_RE.test(text)) {
+    return { page, sheetId: aCode, skip: true, reason: 'ไม่ใช่แผ่นโครงสร้าง' };
+  }
+  return { page, skip: false, reason: 'ไม่ระบุรหัสแผ่น' };
+}
+
+// Ultra-light eng-only whitelist worker for reading 200x120px title-block sheet codes (S-01, A-01, E-01)
+let codeWorkerPromise: Promise<any> | null = null;
+async function getCodeWorker() {
+  if (!codeWorkerPromise) {
+    codeWorkerPromise = (async () => {
+      const { createWorker } = await import('tesseract.js');
+      const w = await createWorker('eng');
+      await w.setParameters({ tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-/' });
+      return w;
+    })();
+  }
+  return codeWorkerPromise;
+}
+
+/** Render ONLY the bottom-right 22%×18% title-block corner (4% of page pixels) and read sheet code in ~40ms. */
+async function classifyScannedCornerFast(doc: PdfDoc, page: number): Promise<FastPageClass> {
+  if (typeof document === 'undefined') return { page, skip: false, reason: 'หน้าสแกน' };
+  const pg = await doc.getPage(page);
+  const scale = 110 / 72;
+  const vp = pg.getViewport({ scale });
+  const cx = Math.floor(vp.width * 0.78);
+  const cy = Math.floor(vp.height * 0.82);
+  const cw = Math.max(40, Math.ceil(vp.width - cx));
+  const ch = Math.max(30, Math.ceil(vp.height - cy));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, cw, ch);
+  // Clip directly into corner via transform offset — never allocates full-page canvas
+  await pg.render({ canvasContext: ctx, viewport: vp, transform: [1, 0, 0, 1, -cx, -cy] } as any).promise;
+  pg.cleanup();
+
+  // 0.5ms photo/3D-render check: high color saturation means cover/perspective, not CAD blueprint
+  const d = ctx.getImageData(0, 0, cw, ch).data;
+  let colorful = 0;
+  const step = 16;
+  const total = Math.max(1, Math.floor(d.length / (4 * step)));
+  for (let i = 0; i < d.length; i += 4 * step) {
+    const r = d[i], g = d[i + 1], b = d[i + 2];
+    if (Math.max(r, g, b) - Math.min(r, g, b) > 38) colorful++;
+  }
+  if (colorful / total > 0.18) {
+    return { page, skip: true, reason: 'ภาพประกอบ/หน้าปก' };
+  }
+
+  // Contrast boost for crisp corner sheet code
+  for (let i = 0; i < d.length; i += 4) {
+    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    const v = lum < 185 ? 0 : 255;
+    d[i] = d[i + 1] = d[i + 2] = v;
+  }
+  ctx.putImageData(new ImageData(d, cw, ch), 0, 0);
+
+  const worker = await getCodeWorker();
+  const { data } = await worker.recognize(canvas);
+  return classifySheetCodeText(page, (data.text || '').trim());
+}
+
+/**
+ * 2-Tier Fast Page Classifier:
+ * - Tier 1 (<30ms total): native PDF vector text layer
+ * - Tier 2 (~40ms/page, scanned pages only): bottom-right corner strip + eng-only whitelist OCR
+ */
 export async function classifyPagesFast(
   doc: PdfDoc,
   fileName: string,
@@ -120,10 +190,37 @@ export async function classifyPagesFast(
   }
   const boqPages = new Set(parseBoqPages(texts, fileName).lines.map(l => l.page));
   const out: Record<number, FastPageClass> = {};
+  const scannedPages: number[] = [];
+
   for (const pt of texts) {
-    const cls = classifyPageTextFast(pt, boqPages.has(pt.page));
+    if (signal?.aborted) return out;
+    if (boqPages.has(pt.page)) {
+      const cls: FastPageClass = { page: pt.page, sheetId: 'BOQ', skip: true, reason: 'หน้า BOQ ปร.4' };
+      out[pt.page] = cls;
+      onProgress?.(pt.page, cls);
+      continue;
+    }
+    const full = pt.items.map(i => i.str).join(' ');
+    if (full.trim().length < 12) {
+      scannedPages.push(pt.page);
+      continue;
+    }
+    const cls = classifySheetCodeText(pt.page, full);
     out[pt.page] = cls;
     onProgress?.(pt.page, cls);
+  }
+
+  for (const p of scannedPages) {
+    if (signal?.aborted) return out;
+    try {
+      const cls = await classifyScannedCornerFast(doc, p);
+      out[p] = cls;
+      onProgress?.(p, cls);
+    } catch {
+      const cls: FastPageClass = { page: p, skip: false, reason: 'หน้าสแกน' };
+      out[p] = cls;
+      onProgress?.(p, cls);
+    }
   }
   return out;
 }
