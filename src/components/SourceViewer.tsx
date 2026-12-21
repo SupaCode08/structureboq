@@ -26,6 +26,7 @@ interface SourceViewerProps {
   onGridChange?: (page: number, next: PageGrid) => void;
   onGridCalibrated?: (page: number, next: PageGrid, axis: 'x' | 'y') => void;
   onBubbleCrop?: (page: number, axis: 'x' | 'y', positions: number[], onDrawnLine: boolean[]) => void;
+  onOcrCrop?: (page: number, box: [number, number, number, number], img: HTMLImageElement) => void;
 }
 
 export const METHOD_LABEL: Record<EvidenceRef['method'], string> = {
@@ -60,6 +61,7 @@ export const SourceViewer: React.FC<SourceViewerProps> = ({
   onGridChange,
   onGridCalibrated,
   onBubbleCrop,
+  onOcrCrop,
 }) => {
   const ctx = useDocSource();
   const pageUrl = pageUrlProp || ctx.pageUrl;
@@ -111,6 +113,7 @@ export const SourceViewer: React.FC<SourceViewerProps> = ({
         onGridChange={onGridChange ? next => onGridChange(currentPage, next) : undefined}
         onGridCalibrated={onGridCalibrated ? (next, axis) => onGridCalibrated(currentPage, next, axis) : undefined}
         onBubbleCrop={onBubbleCrop ? (axis, pos, on) => onBubbleCrop(currentPage, axis, pos, on) : undefined}
+        onOcrCrop={onOcrCrop ? (box, im) => onOcrCrop(currentPage, box, im) : undefined}
         toolbarLeft={
           <>
             {totalPages > 1 && (

@@ -162,7 +162,10 @@ function gridPoint(sheet: SheetReading, ref?: string | null): { x: number; y: nu
 }
 
 function bestSection(defs: SectionDef[]): SectionDef {
-  const filled = (s: SectionDef) => [s.width_m, s.depth_m, s.thickness_m, s.plan_w_m, s.top_rebar, s.bottom_rebar, s.main_rebar, s.stirrup].filter(v => v != null && v !== '').length;
+  // a value the reader inferred does not count: a copy read from the drawing wins over one filled by inference
+  const read = (s: SectionDef, f: string, v: unknown) => v != null && v !== '' && !s.inferred_fields?.includes(f);
+  const filled = (s: SectionDef) => [read(s, 'width', s.width_m), read(s, 'depth', s.depth_m), read(s, 'thickness', s.thickness_m), read(s, 'plan_w', s.plan_w_m),
+    read(s, 'top_rebar', s.top_rebar), read(s, 'bottom_rebar', s.bottom_rebar), read(s, 'main_rebar', s.main_rebar), read(s, 'stirrup', s.stirrup)].filter(Boolean).length;
   return [...defs].sort((a, b) => filled(b) - filled(a) || (b.confidence ?? 0.5) - (a.confidence ?? 0.5))[0];
 }
 
@@ -411,7 +414,7 @@ export function mergeSheetReadings(
             if (!bd) { bd = typicalBeamWD[1]; fs.depth = 'assumed'; }
             conflicts.push(`ไม่พบหน้าตัด ${piece.tag} ครบ — ใช้หน้าตัดคานที่พบบ่อยในชุดแบบ ${typicalBeamWD.join('×')} ม. ตรวจยืนยัน`);
           }
-          fs.rebar = sec?.def.top_rebar || sec?.def.bottom_rebar ? (sec.def.inferred_fields?.includes('top_rebar') ? 'inferred' : 'drawing') : 'missing';
+          fs.rebar = sec?.def.top_rebar || sec?.def.bottom_rebar ? (sec.def.inferred_fields?.some(f => f === 'top_rebar' || f === 'stirrup') ? 'inferred' : 'drawing') : 'missing';
           if (sec?.def.section_conflicts?.length) { conflicts.push(...sec.def.section_conflicts); conf = Math.min(conf, 0.6); }
           // shortcut: square columns only (w === d), orientation along beam unneeded
           const colEnd = (grid?: string | null) => {
@@ -508,7 +511,7 @@ export function mergeSheetReadings(
           if (!h) h = sh.sheet_type === 'footing_plan' ? assumptions.columnStubHeightM : assumptions.storeyHeightM;
           fs.width = d?.width_m ? 'drawing' : 'missing';
           fs.depth = d?.depth_m ? 'drawing' : 'missing';
-          fs.rebar = d?.main_rebar ? 'drawing' : 'missing';
+          fs.rebar = d?.main_rebar ? (d.inferred_fields?.includes('stirrup') ? 'inferred' : 'drawing') : 'missing';
           const main = rebarCount(d?.main_rebar);
           if (d?.section_conflicts?.length) { conflicts.push(...d.section_conflicts); conf = Math.min(conf, 0.6); }
           pushMember({

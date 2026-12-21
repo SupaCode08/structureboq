@@ -119,7 +119,7 @@ export const BoqComparison: React.FC<BoqComparisonProps> = ({
                   {boq.variants.map(v => <option key={v} value={v}>{v}</option>)}
                 </select>
               )}
-              {boq.warnings.map((w, i) => <span key={i} className={muted}>· {w}</span>)}
+              {boq.warnings.map((w, i) => <span key={i} className={/ตรวจต้นฉบับ/.test(w) ? 'text-amber-600 font-medium' : muted}>· {w}</span>)}
             </div>
           )}
         </div>

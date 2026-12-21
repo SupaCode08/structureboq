@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2, XCircle, ChevronLeft, ChevronRight, AlertTriangle,
-  Info, Undo2, Eye, Plus, Trash2, BookOpen, Table2, ListChecks, History, Copy, MapPin, Grid3X3, Ruler, ScanSearch, PanelRightClose, PanelRightOpen,
+  Info, Undo2, Eye, Plus, Trash2, Table2, ListChecks, History, Copy, MapPin, Grid3X3, Ruler, ScanSearch, PanelRightClose, PanelRightOpen, Type,
 } from 'lucide-react';
 import type { CalculatedQuantity, EvidenceRef, ExtractedMember, FieldSource, MemberType, ReviewDecision } from '../engine/qsEngine';
 import { approvalFor, conflictStatuses, fieldsApprovalCannotCover } from '../engine/qsEngine';
@@ -11,20 +11,16 @@ import {
 } from '../engine/projectTools';
 import type { GridMode } from './PdfViewer';
 import type { CompletenessFinding, SheetReading } from '../engine/sheetMerge';
-import type { PageOcr } from '../pdf/types';
 import type { ReviewLogEntry } from '../engine/reviewLog';
 import { FootingRebarSets } from './FootingRebarSets';
-import { ConflictPanel } from './ConflictPanel';
-import { DuplicatePanel } from './DuplicatePanel';
 import { SourceViewer } from './SourceViewer';
 import { SectionTable, TYPE_TH, SOURCE_BADGE } from './SectionTable';
 import { ReviewHistory } from './ReviewHistory';
-import { ProjectCodePanel } from './ProjectCodePanel';
 import { RebarInput } from './RebarInput';
 import { createBlankMember, fieldsForInstance, type ReviewFieldDef } from './reviewFields';
 
 type QueueFilter = 'todo' | 'spot' | 'auto' | 'done' | 'all';
-type ReviewStep = 'codes' | 'table' | 'items' | 'history';
+type ReviewStep = 'table' | 'items' | 'history';
 
 interface ReviewWorkspaceProps {
   items: CalculatedQuantity[];
@@ -41,7 +37,6 @@ interface ReviewWorkspaceProps {
   totalPages?: number;
   pageGrids?: PageGridMap;
   onUpdatePageGrid?: (page: number, grid: PageGrid) => void;
-  ocrPages?: PageOcr[];
   reviewLog?: ReviewLogEntry[];
   onUndo?: (id: string) => void;
   onOpenItem?: (item: CalculatedQuantity) => void;
@@ -79,7 +74,6 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
   totalPages = 0,
   pageGrids = {},
   onUpdatePageGrid,
-  ocrPages = [],
   reviewLog = [],
   onUndo,
   onOpenItem,
@@ -104,6 +98,7 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
   const [placeMode, setPlaceMode] = useState(false);
   const [viewerPage, setViewerPage] = useState(1);
   const [gridMode, setGridMode] = useState<GridMode>('view');
+  const [ocrStatus, setOcrStatus] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true); // closed: the drawing takes the whole width
   const [sectionMember, setSectionMember] = useState<ExtractedMember | undefined>(undefined);
   const levels = useMemo(() => listMemberLevels(members), [members]);
@@ -336,9 +331,8 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
           {/* Segmented Stepper */}
           <div className="inline-flex flex-wrap items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
             {([
-              ['codes', '1. รหัสโครงการ', BookOpen],
-              ['table', '2. หน้าตัดตามเบอร์', Table2],
-              ['items', `3. ตรวจรายชิ้น (${counts.todo})`, ListChecks],
+              ['table', '1. หน้าตัดตามเบอร์', Table2],
+              ['items', `2. ตรวจรายชิ้น (${counts.todo})`, ListChecks],
               ['history', `ประวัติ (${reviewLog.filter(e => !e.undoneAt).length})`, History],
             ] as const).map(([id, label, Icon]) => (
               <button
@@ -572,6 +566,15 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                     </button>
                     <button
                       type="button"
+                      onClick={() => { setGridMode(gridMode === 'ocr_crop' ? 'view' : 'ocr_crop'); setPlaceMode(false); setOcrStatus(null); }}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded border font-medium ${gridMode === 'ocr_crop' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white hover:bg-indigo-50 text-indigo-700 border-indigo-200'}`}
+                      title="ลากครอบช่องตารางหน้าตัดหรือเบอร์ชิ้นส่วนเพื่ออ่าน OCR เฉพาะจุดนั้น"
+                    >
+                      <Type className="w-3.5 h-3.5" />
+                      ครอบอ่าน OCR
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => {
                         const seeded = seedPageGridFromReading(readings.find(r => r.page === viewerPage)) || createDefaultPageGrid();
                         onUpdatePageGrid(viewerPage, seeded);
@@ -605,6 +608,7 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                   <>
                     {([
                       ['crop', 'ครอบบับเบิล'],
+                      ['ocr_crop', 'ครอบอ่าน OCR'],
                       ['view', 'แสดง'],
                       ['edit', 'ลากปรับเส้น'],
                       ['calibrate', 'ปรับระยะ 2 เส้น'],
@@ -613,14 +617,15 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                       <button
                         key={m}
                         type="button"
-                        onClick={() => { setGridMode(m); if (m === 'edit' || m === 'calibrate' || m === 'crop') setPlaceMode(false); }}
+                        onClick={() => { setGridMode(m); setOcrStatus(null); if (m === 'edit' || m === 'calibrate' || m === 'crop' || m === 'ocr_crop') setPlaceMode(false); }}
                         className={`px-2 py-1 rounded border font-medium ${
                           gridMode === m
-                            ? 'bg-[#2343C4] text-white border-[#2343C4]'
+                            ? m === 'ocr_crop' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-[#2343C4] text-white border-[#2343C4]'
                             : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
                         }`}
                       >
                         {m === 'crop' && <ScanSearch className="w-3 h-3 inline mr-1" />}
+                        {m === 'ocr_crop' && <Type className="w-3 h-3 inline mr-1" />}
                         {m === 'calibrate' && <Ruler className="w-3 h-3 inline mr-1" />}
                         {label}
                       </button>
@@ -687,11 +692,28 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                   onUpdatePageGrid(page, next);
                   if (next.x.length > 0 && next.y.length > 0) setGridMode('view');
                 } : undefined}
+                onOcrCrop={async (page, box, img) => {
+                  setOcrStatus('กำลังอ่าน OCR เฉพาะกรอบที่เลือก…');
+                  try {
+                    const { ocrCropFromImage, parseMemberFromText } = await import('../pdf/litePipeline');
+                    const { text, confidence } = await ocrCropFromImage(img, box);
+                    const parsed = parseMemberFromText(text, page, box, 'vision');
+                    if (parsed && onAddMember) {
+                      onAddMember(parsed);
+                      setOcrStatus(`เพิ่ม ${parsed.tag} (${parsed.width}×${parsed.depth} ม.) จาก OCR (${confidence}%) แล้ว`);
+                      setGridMode('view');
+                    } else {
+                      setOcrStatus(text ? `อ่านได้ (${confidence}%): “${text.slice(0, 100)}” — ไม่พบรูปแบบขนาด เช่น B1 0.20x0.40` : 'ไม่พบข้อความในกรอบที่เลือก');
+                    }
+                  } catch (err) {
+                    setOcrStatus('อ่าน OCR ไม่สำเร็จ: ' + (err as Error).message);
+                  }
+                }}
                 onGridCalibrated={(page, nextGrid, axis) => {
                   const updates = applyGridSpansToMembers(members, nextGrid, page, axis);
                   if (updates.length > 0) onUpdateMembers(updates);
                 }}
-                onPickPoint={placeMode && gridMode !== 'edit' && gridMode !== 'calibrate' && gridMode !== 'crop' && placeTarget && onAddMember ? (page, pt) => onAddMember(createPlacedMember(placeTarget, page, pt, undefined, readings.find(r => r.page === page), pageGrids[page])) : undefined}
+                onPickPoint={placeMode && gridMode !== 'edit' && gridMode !== 'calibrate' && gridMode !== 'crop' && gridMode !== 'ocr_crop' && placeTarget && onAddMember ? (page, pt) => onAddMember(createPlacedMember(placeTarget, page, pt, undefined, readings.find(r => r.page === page), pageGrids[page])) : undefined}
                 context={items
                   .filter(i => i.itemId !== selected?.itemId)
                   .map(i => {
@@ -711,6 +733,17 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                   })()}
                 </div>
               )}
+              {gridMode === 'ocr_crop' && (
+                <div className="pointer-events-none absolute bottom-3 left-14 z-30 max-w-md px-3 py-1.5 rounded-lg bg-indigo-900/90 text-white text-xs shadow-lg">
+                  {ocrStatus || 'ลากกรอบครอบช่องตารางหน้าตัดหรือป้ายชิ้นส่วน (เช่น B1 0.20x0.40) เพื่อรัน OCR เฉพาะจุดนั้น'}
+                </div>
+              )}
+              {ocrStatus && gridMode !== 'ocr_crop' && (
+                <div className="absolute bottom-3 left-14 z-30 flex items-center gap-2 max-w-md px-3 py-1.5 rounded-lg bg-slate-900/90 text-white text-xs shadow-lg">
+                  <span>{ocrStatus}</span>
+                  <button type="button" onClick={() => setOcrStatus(null)} className="px-1.5 py-0.5 rounded bg-white/20 hover:bg-white/30">×</button>
+                </div>
+              )}
               {gridMode === 'calibrate' && pageGrids[viewerPage] && (
                 <div className="pointer-events-none absolute bottom-3 left-14 z-30 max-w-md px-3 py-1.5 rounded-lg bg-[#1B2230]/90 text-white text-xs shadow-lg">
                   คลิกเส้นนอกสุด <b>2 เส้น</b> แล้วใส่ระยะรวม (ม.) เพื่อตั้งสเกลทั้งแกนก่อน จากนั้นคลิกทีละ 2 เส้นที่ติดกันเพื่อใส่ระยะแต่ละช่วง (แก้เฉพาะช่วงนั้น)
@@ -727,16 +760,6 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
 
           {/* RIGHT PANE (~32%): Independent-scroll Inspector */}
           <div className={`w-full lg:w-[400px] xl:w-[450px] shrink-0 border-t lg:border-t-0 lg:border-l border-slate-200 bg-white overflow-y-auto p-4 space-y-4 ${inspectorOpen ? '' : 'lg:hidden'}`}>
-            {step === 'codes' && (
-              <ProjectCodePanel
-                members={members}
-                pages={ocrPages}
-                reviewer={reviewer}
-                onUpdateMembers={onUpdateMembers}
-                onContinue={() => setStep('table')}
-              />
-            )}
-
             {step === 'table' && (members.length === 0 ? (
               <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
                 <div>
@@ -867,54 +890,6 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                           <span>{selected.review.status === 'approved' ? 'อนุมัติแล้ว' : 'ไม่นับรายการนี้'}{selected.review.note ? ` — ${selected.review.note}` : ''}</span>
                           <button onClick={() => decide(null)} className="ml-auto inline-flex items-center gap-1 underline"><Undo2 className="w-3 h-3" />ยกเลิก</button>
                         </div>
-                      )}
-
-                      {selected.duplicate && selected.duplicate.group.classification !== 'SAME_SPECIFICATION' && (
-                        selected.duplicate.group.blocking ? (
-                          <DuplicatePanel
-                            key={`${selected.itemId}:${selected.duplicate.group.key}:${selected.duplicate.group.decision?.at ?? 'none'}`}
-                            group={selected.duplicate.group}
-                            items={items}
-                            members={members}
-                            reviewer={reviewer}
-                            revision={revision}
-                            onAskReviewer={() => reviewerRef.current?.focus()}
-                            onDecide={onUpdateMembers}
-                            onOpenItem={id => setSelectedId(id)}
-                          />
-                        ) : (
-                          <details className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-600">
-                            <summary className="cursor-pointer font-medium">
-                              เบอร์เดียวกัน {selected.duplicate.group.occurrences.length} ตำแหน่ง (คนละชิ้น · ไม่ต้องตัดสิน)
-                            </summary>
-                            <div className="mt-2">
-                              <DuplicatePanel
-                                key={`${selected.itemId}:${selected.duplicate.group.key}:${selected.duplicate.group.decision?.at ?? 'none'}`}
-                                group={selected.duplicate.group}
-                                items={items}
-                                members={members}
-                                reviewer={reviewer}
-                                revision={revision}
-                                onAskReviewer={() => reviewerRef.current?.focus()}
-                                onDecide={onUpdateMembers}
-                                onOpenItem={id => setSelectedId(id)}
-                              />
-                            </div>
-                          </details>
-                        )
-                      )}
-
-                      {member && selected.memberIndex !== undefined && !!selected.conflicts?.length && (
-                        <ConflictPanel
-                          key={selected.itemId}
-                          member={member}
-                          conflicts={selected.conflicts}
-                          approvalState={selected.approvalState}
-                          reviewer={reviewer}
-                          revision={revision}
-                          onAskReviewer={() => reviewerRef.current?.focus()}
-                          onResolve={patch => onUpdateMembers([{ index: selected.memberIndex!, patch }])}
-                        />
                       )}
 
                       {selected.approvalState === 'STALE' && (
