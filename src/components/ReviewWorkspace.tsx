@@ -695,15 +695,16 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                 onOcrCrop={async (page, box, img) => {
                   setOcrStatus('กำลังอ่าน OCR เฉพาะกรอบที่เลือก…');
                   try {
-                    const { ocrCropFromImage, parseMemberFromText } = await import('../pdf/litePipeline');
+                    const { ocrCropFromImage, parseMembersFromText } = await import('../pdf/litePipeline');
                     const { text, confidence } = await ocrCropFromImage(img, box);
-                    const parsed = parseMemberFromText(text, page, box, 'vision');
-                    if (parsed && onAddMember) {
-                      onAddMember(parsed);
-                      setOcrStatus(`เพิ่ม ${parsed.tag} (${parsed.width}×${parsed.depth} ม.) จาก OCR (${confidence}%) แล้ว`);
+                    const parsedList = parseMembersFromText(text, page, box, 'vision');
+                    if (parsedList.length > 0 && onAddMember) {
+                      for (const p of parsedList) onAddMember(p);
+                      const summary = parsedList.map(p => `${p.tag} (${p.width}×${p.depth}ม.)`).join(', ');
+                      setOcrStatus(`เพิ่ม ${parsedList.length} ชิ้นส่วนจาก OCR (${confidence}%): ${summary}`);
                       setGridMode('view');
                     } else {
-                      setOcrStatus(text ? `อ่านได้ (${confidence}%): “${text.slice(0, 100)}” — ไม่พบรูปแบบขนาด เช่น B1 0.20x0.40` : 'ไม่พบข้อความในกรอบที่เลือก');
+                      setOcrStatus(text ? `อ่านได้ (${confidence}%): “${text.slice(0, 120)}” — ไม่พบรูปแบบขนาด เช่น B1 0.20x0.40` : 'ไม่พบข้อความในกรอบที่เลือก');
                     }
                   } catch (err) {
                     setOcrStatus('อ่าน OCR ไม่สำเร็จ: ' + (err as Error).message);
