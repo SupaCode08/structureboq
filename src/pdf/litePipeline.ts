@@ -13,7 +13,7 @@ import { parseBoqPages, boqTotalsByVariant } from './boqParser';
 import { extractStructuralNotesFromWords, applyGeneralNotesToSpecs } from './structuralNotesParser';
 import { readSheets } from './sheetReader';
 import { barPhrases, formatBar } from './barNotation';
-import { CORNER_OCR_FAILED, photoVerdict, sheetCodeVerdict, titleBlockVerdict } from './titleBlock';
+import { CORNER_OCR_FAILED, memoizable, photoVerdict, sheetCodeVerdict, titleBlockVerdict } from './titleBlock';
 import type { PageOcr, PageText } from './types';
 
 export type PdfDoc = PDFDocumentProxy;
@@ -128,13 +128,18 @@ export function classifyPageTextFast(pt: PageText, isBoqPage: boolean): FastPage
 }
 
 // Local eng-only whitelist worker from public/tesseract/ (never hits CDN)
+// Freed via terminateCodeWorker() once PageSelector closes so 4GB RAM machines stay light.
 let codeWorkerPromise: Promise<any> | null = null;
 async function getCodeWorker() {
   if (!codeWorkerPromise) {
     codeWorkerPromise = (async () => {
       const { createWorker } = await import('tesseract.js');
       const w = await createWorker('eng', 1, localTessOpts());
-      await w.setParameters({ tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-/' });
+      await w.setParameters({
+        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-/',
+        // PSM 11 (SPARSE_TEXT) finds isolated sheet codes inside title-block boxes faster & more accurately
+        tessedit_pageseg_mode: '11' as any,
+      });
       return w;
     })().catch(err => {
       codeWorkerPromise = null;
@@ -144,18 +149,31 @@ async function getCodeWorker() {
   return codeWorkerPromise;
 }
 
-/** Render ONLY the bottom-right 28%×32% title-block corner at 180 DPI (never full page) and classify via titleBlock.ts. */
+export async function terminateCodeWorker() {
+  if (!codeWorkerPromise) return;
+  const p = codeWorkerPromise;
+  codeWorkerPromise = null;
+  try {
+    const w = await p;
+    await w?.terminate?.();
+  } catch { /* ignore */ }
+}
+
+let reusableCornerCanvas: HTMLCanvasElement | null = null;
+
+/** Render ONLY the bottom-right 24%×28% title-block corner at 150 DPI into a reused canvas (low RAM, ~3% of page pixels). */
 async function classifyScannedCornerFast(doc: PdfDoc, page: number): Promise<FastPageClass> {
   if (typeof document === 'undefined') return { page, skip: false, reason: 'หน้าสแกน' };
   const pg = await doc.getPage(page);
-  const scale = 180 / 72;
+  const scale = 150 / 72;
   const vp = pg.getViewport({ scale });
-  const cx = Math.floor(vp.width * 0.72);
-  const cy = Math.floor(vp.height * 0.68);
-  const cw = Math.max(60, Math.ceil(vp.width - cx));
-  const ch = Math.max(40, Math.ceil(vp.height - cy));
+  const cx = Math.floor(vp.width * 0.76);
+  const cy = Math.floor(vp.height * 0.72);
+  const cw = Math.max(60, Math.min(640, Math.ceil(vp.width - cx)));
+  const ch = Math.max(40, Math.min(480, Math.ceil(vp.height - cy)));
 
-  const canvas = document.createElement('canvas');
+  if (!reusableCornerCanvas) reusableCornerCanvas = document.createElement('canvas');
+  const canvas = reusableCornerCanvas;
   canvas.width = cw;
   canvas.height = ch;
   const ctx = canvas.getContext('2d')!;
@@ -183,25 +201,45 @@ async function classifyScannedCornerFast(doc: PdfDoc, page: number): Promise<Fas
 }
 
 /**
- * 2-Tier Fast Page Classifier:
+ * 2-Tier Fast Page Classifier with persistent memo cache:
+ * - Tier 0 (<5ms total): localStorage memo by fileHash (never caches CORNER_OCR_FAILED)
  * - Tier 1 (<30ms total): native PDF vector text layer
- * - Tier 2 (~80-150ms/page, scanned pages only): bottom-right title-block corner + local eng whitelist OCR
+ * - Tier 2 (scanned pages only): bottom-right corner strip + reused canvas + local eng sparse-text OCR, yielding between pages
  */
 export async function classifyPagesFast(
   doc: PdfDoc,
   fileName: string,
   onProgress?: (page: number, cls: FastPageClass) => void,
   signal?: AbortSignal,
+  fileHash?: string,
 ): Promise<Record<number, FastPageClass>> {
+  const memoKey = fileHash ? `structboq_sort::${fileHash}` : '';
+  let memo: Record<number, FastPageClass> = {};
+  if (memoKey) {
+    try {
+      const raw = localStorage.getItem(memoKey);
+      if (raw) memo = JSON.parse(raw);
+    } catch { /* ignore storage errors */ }
+  }
+
   const texts: PageText[] = [];
+  const needText: number[] = [];
   for (let p = 1; p <= doc.numPages; p++) {
+    if (signal?.aborted) return {};
+    if (memo[p] && memoizable(memo[p])) {
+      onProgress?.(p, memo[p]);
+      continue;
+    }
+    needText.push(p);
+  }
+  for (const p of needText) {
     if (signal?.aborted) return {};
     const pg = await doc.getPage(p);
     texts.push(toPageText(p, pg.getViewport({ scale: 1 }), (await pg.getTextContent()) as any));
     pg.cleanup();
   }
-  const boqPages = new Set(parseBoqPages(texts, fileName).lines.map(l => l.page));
-  const out: Record<number, FastPageClass> = {};
+  const boqPages = new Set(texts.length ? parseBoqPages(texts, fileName).lines.map(l => l.page) : []);
+  const out: Record<number, FastPageClass> = { ...memo };
   const scannedPages: number[] = [];
 
   for (const pt of texts) {
@@ -224,6 +262,8 @@ export async function classifyPagesFast(
 
   for (const p of scannedPages) {
     if (signal?.aborted) return out;
+    // Yield so thumbnails & checkboxes stay responsive on low-spec CPUs
+    await new Promise(r => setTimeout(r, 0));
     try {
       const cls = await classifyScannedCornerFast(doc, p);
       out[p] = cls;
@@ -233,6 +273,21 @@ export async function classifyPagesFast(
       out[p] = cls;
       onProgress?.(p, cls);
     }
+  }
+
+  if (scannedPages.length) {
+    if (reusableCornerCanvas) { reusableCornerCanvas.width = 1; reusableCornerCanvas.height = 1; }
+    void terminateCodeWorker();
+  }
+
+  if (memoKey) {
+    try {
+      const cleanMemo: Record<number, FastPageClass> = {};
+      for (const [k, v] of Object.entries(out)) {
+        if (memoizable(v)) cleanMemo[Number(k)] = v;
+      }
+      localStorage.setItem(memoKey, JSON.stringify(cleanMemo));
+    } catch { /* quota full: skip memo */ }
   }
   return out;
 }

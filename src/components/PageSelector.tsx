@@ -6,6 +6,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import type { PdfDoc } from '../pdf/litePipeline';
 import { canProcess, deselectAll, invert, recallSelection, rememberSelection, selectAll, selectOnly, selectionFor, toggle, type PageSelection } from '../pdf/pageSelection';
+import { CORNER_OCR_FAILED } from '../pdf/titleBlock';
 
 const THUMB_W = 150;
 // localStorage can be missing or throw (private window, blocked site data): then nothing is remembered
@@ -134,6 +135,7 @@ export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onRea
             }
           },
           ac.signal,
+          fileHash,
         ).finally(() => {
           if (live.current && !ac.signal.aborted) setSortDone(true);
         });
@@ -149,7 +151,7 @@ export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onRea
 
   const btn = 'px-2.5 py-1 rounded-md border border-slate-300 text-sm hover:bg-slate-50';
   const structuralPages = Object.entries(sorted).filter(([, v]) => !v.skip && v.sheetId).map(([p]) => Number(p));
-  const ocrFailed = Object.values(sorted).filter(v => !v.skip && !v.sheetId && v.reason);
+  const ocrFailed = Object.values(sorted).filter(v => v.reason === CORNER_OCR_FAILED);
   return (
     <div data-page-selector={fileHash} className="space-y-3">
       <div className="flex flex-wrap items-center gap-2 text-sm">
