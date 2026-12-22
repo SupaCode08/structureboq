@@ -18,6 +18,8 @@ interface SourceViewerProps {
   onPickPoint?: (page: number, pt: { x: number; y: number }) => void;
   /** Total pages of loaded PDF (enables manual page browsing even without OCR evidence) */
   totalPages?: number;
+  /** Optional Thai sheet type label per page (e.g. แปลนคาน/พื้น, แบบขยาย) */
+  pageTypes?: Record<number, string>;
   /** Controlled or observed active page callback */
   onPageChange?: (page: number) => void;
   /** Per-page interactive gridlines */
@@ -55,6 +57,7 @@ export const SourceViewer: React.FC<SourceViewerProps> = ({
   context = [],
   onPickPoint,
   totalPages = 0,
+  pageTypes,
   onPageChange,
   pageGrids,
   gridMode = 'view',
@@ -133,7 +136,7 @@ export const SourceViewer: React.FC<SourceViewerProps> = ({
                   className="h-8 px-1.5 rounded-md border border-slate-200 bg-white text-xs font-medium text-slate-700"
                 >
                   {Array.from({ length: totalPages }, (_, i) => i + 1).map(p => (
-                    <option key={p} value={p}>น.{p}/{totalPages}</option>
+                    <option key={p} value={p}>น.{p}/{totalPages}{pageTypes?.[p] ? ` · ${pageTypes[p]}` : ''}</option>
                   ))}
                 </select>
                 <button

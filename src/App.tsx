@@ -224,18 +224,24 @@ export default function App() {
     return { result, restored: members !== members0 };
   };
 
-  /** Runs the ultra-fast Lite pipeline (<150ms sheetReader + barNotation + sheetMerge, zero ONNX/Paddle) and opens ReviewWorkspace. */
-  const processPdf = async (doc: PdfDoc, fileName: string, opts: { pages?: string; cachedOcr?: any[]; cachedBoqOcr?: any[]; boqVariant?: string; datasetName?: string; footingVariant?: string; reviewKey?: string }) => {
+  /** Runs the full-accuracy lightweight pipeline (0 MB ONNX/Paddle, <60 MB RAM, cached local OCR + sheetReader + sheetMerge) and opens ReviewWorkspace. */
+  const processPdf = async (doc: PdfDoc, fileName: string, opts: { pages?: string; cachedOcr?: any[]; cachedBoqOcr?: any[]; boqVariant?: string; datasetName?: string; footingVariant?: string; reviewKey?: string; fileHash?: string; abortSignal?: AbortSignal }) => {
     const key = `${fileName}:${Date.now()}`;
-    const { extractLitePages, parsePageSpec } = await pipeline();
+    const { extractLitePages, isPlanSheetType, parsePageSpec } = await pipeline();
     const selPages = parsePageSpec(opts.pages, doc.numPages);
     const out = await destroyOnError(doc, () =>
       extractLitePages(
         doc,
         selPages,
         fileName,
-        { cachedOcr: opts.cachedOcr, cachedBoqOcr: opts.cachedBoqOcr, footingVariant: opts.footingVariant },
-        (message, frac) => setProgress({ message, frac }),
+        {
+          cachedOcr: opts.cachedOcr,
+          cachedBoqOcr: opts.cachedBoqOcr,
+          footingVariant: opts.footingVariant,
+          fileHash: opts.fileHash,
+          abortSignal: opts.abortSignal,
+        },
+        (message, frac) => { if (!opts.abortSignal?.aborted) setProgress({ message, frac }); },
       ),
     );
     swapDoc(drawingDoc, { doc, key });
@@ -243,20 +249,27 @@ export default function App() {
     setCadPreviewUrl(null);
     setReadings(out.readings);
     const seededGrids: PageGridMap = {};
+    // Only seed interactive gridlines on PLAN sheets — never on section_detail / notes / index sheets
     for (const r of out.readings) {
+      if (!isPlanSheetType(r.sheet_type)) continue;
       const g = seedPageGridFromReading(r);
       if (g) seededGrids[r.page] = g;
     }
     setPageGrids(seededGrids);
     setDocVersion(v => v + 1);
     setActiveTab('review');
+    const modeNote = out.ocrPagesRead > 0
+      ? `OCR เบา ${out.ocrPagesRead} หน้า`
+      : out.cachedPagesHit > 0
+        ? `แคชเร็ว ${out.cachedPagesHit} หน้า`
+        : 'เวกเตอร์';
     return applyExtraction({
       fileName, datasetName: opts.datasetName, reviewKey: opts.reviewKey, docId: 'local', members: out.members, completeness: out.completeness,
       mergeNotes: [], boq: out.boq, boqVariant: opts.boqVariant,
       audit: {
         file_name: fileName,
-        file_type: out.hasTextLayer ? `PDF โครงสร้าง · Lite (${out.elapsedMs}ms)` : `PDF สแกน · Lite (${out.elapsedMs}ms)`,
-        is_scanned: !out.hasTextLayer, page_or_layer_count: out.pageCount, detected_unit: 'm', warnings: out.warnings,
+        file_type: `PDF (${modeNote} · ${(out.elapsedMs / 1000).toFixed(2)} วิ)`,
+        is_scanned: out.ocrPagesRead > 0 || !out.hasTextLayer, page_or_layer_count: out.pageCount, detected_unit: 'm', warnings: out.warnings,
         material_specs: out.materialSpecs,
       },
     }, fileName);
@@ -458,7 +471,7 @@ export default function App() {
         drawingPdfBytes.current = { name: file.name, bytes: new Uint8Array(rawBuf.slice(0)) };
         saveFileHandle.current = null;
         const doc = await loadPdf(rawBuf);
-        outcome = await processPdf(doc, file.name, { pages, reviewKey });
+        outcome = await processPdf(doc, file.name, { pages, reviewKey, fileHash: drawing.sha256 ?? fileKey(file, drawing), abortSignal: ac.signal });
         foundBoq = !!boqDoc.current && boqDoc.current.doc === doc;
       }
       finished = true;

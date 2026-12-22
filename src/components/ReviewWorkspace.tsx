@@ -11,6 +11,7 @@ import {
 } from '../engine/projectTools';
 import type { GridMode } from './PdfViewer';
 import type { CompletenessFinding, SheetReading } from '../engine/sheetMerge';
+import { isPlanSheetType, SHEET_TYPE_LABEL_TH } from '../pdf/litePipeline';
 import type { ReviewLogEntry } from '../engine/reviewLog';
 import { FootingRebarSets } from './FootingRebarSets';
 import { SourceViewer } from './SourceViewer';
@@ -102,6 +103,16 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
   const [inspectorOpen, setInspectorOpen] = useState(true); // closed: the drawing takes the whole width
   const [sectionMember, setSectionMember] = useState<ExtractedMember | undefined>(undefined);
   const levels = useMemo(() => listMemberLevels(members), [members]);
+  const pageTypes = useMemo(() => {
+    const map: Record<number, string> = {};
+    for (const r of readings) {
+      const label = SHEET_TYPE_LABEL_TH[r.sheet_type];
+      if (!label) continue;
+      map[r.page] = map[r.page] && map[r.page] !== label ? 'แปลน+แบบขยาย' : label;
+    }
+    return map;
+  }, [readings]);
+  const viewerReading = useMemo(() => readings.find(r => r.page === viewerPage), [readings, viewerPage]);
 
   const reviewerRef = useRef<HTMLInputElement>(null);
 
@@ -545,6 +556,11 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                   <Grid3X3 className="w-3.5 h-3.5" style={{ color: '#2343C4' }} />
                   ผังกริด น.{viewerPage}
                 </span>
+                {pageTypes[viewerPage] && (
+                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold mr-1 ${isPlanSheetType(viewerReading?.sheet_type) ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-800 border border-amber-200'}`}>
+                    {pageTypes[viewerPage]}
+                  </span>
+                )}
                 <button
                   type="button"
                   onClick={() => setInspectorOpen(o => !o)}
@@ -683,6 +699,7 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                 theme={theme}
                 height="100%"
                 totalPages={totalPages}
+                pageTypes={pageTypes}
                 onPageChange={setViewerPage}
                 pageGrids={pageGrids}
                 gridMode={gridMode}
@@ -695,13 +712,28 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                 onOcrCrop={async (page, box, img) => {
                   setOcrStatus('กำลังอ่าน OCR เฉพาะกรอบที่เลือก…');
                   try {
-                    const { ocrCropFromImage, parseMembersFromText } = await import('../pdf/litePipeline');
+                    const { mergeCroppedMemberIntoExisting, ocrCropFromImage, parseMembersFromText } = await import('../pdf/litePipeline');
                     const { text, confidence } = await ocrCropFromImage(img, box);
                     const parsedList = parseMembersFromText(text, page, box, 'vision');
                     if (parsedList.length > 0 && onAddMember) {
-                      for (const p of parsedList) onAddMember(p);
+                      let added = 0, updated = 0;
+                      const working = [...members];
+                      const patches: { index: number; patch: Partial<ExtractedMember> }[] = [];
+                      for (const p of parsedList) {
+                        const res = mergeCroppedMemberIntoExisting(working, p);
+                        if (res.action === 'update') {
+                          patches.push({ index: res.index, patch: res.patch });
+                          working[res.index] = { ...working[res.index], ...res.patch };
+                          updated++;
+                        } else {
+                          onAddMember(res.member);
+                          working.push(res.member);
+                          added++;
+                        }
+                      }
+                      if (patches.length > 0) onUpdateMembers(patches);
                       const summary = parsedList.map(p => `${p.tag} (${p.width}×${p.depth}ม.)`).join(', ');
-                      setOcrStatus(`เพิ่ม ${parsedList.length} ชิ้นส่วนจาก OCR (${confidence}%): ${summary}`);
+                      setOcrStatus(`อ่านสำเร็จ (${confidence}%): เพิ่ม ${added} · อัปเดตหน้าตัดเดิม ${updated} (ไม่นับซ้ำ) — ${summary}`);
                       setGridMode('view');
                     } else {
                       setOcrStatus(text ? `อ่านได้ (${confidence}%): “${text.slice(0, 120)}” — ไม่พบรูปแบบขนาด เช่น B1 0.20x0.40` : 'ไม่พบข้อความในกรอบที่เลือก');

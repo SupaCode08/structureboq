@@ -361,27 +361,208 @@ export interface LiteExtractionResult {
   warnings: string[];
   elapsedMs: number;
   hasTextLayer: boolean;
+  ocrPagesRead: number;
+  cachedPagesHit: number;
+}
+
+const ocrCacheStore = indexedDbStore<PageOcr>('structboq-ocr-cache', 'pages');
+
+/**
+ * Pure helper: merge newly cropped/read member specs (from section detail / side view)
+ * into existing plan members (top view) WITHOUT creating duplicate counts.
+ */
+export function mergeCroppedMemberIntoExisting(
+  existing: ExtractedMember[],
+  incoming: ExtractedMember,
+): { action: 'update'; index: number; patch: Partial<ExtractedMember> } | { action: 'add'; member: ExtractedMember } {
+  const norm = (s: string) => s.trim().toUpperCase().replace(/\s+/g, '');
+  const tagKey = norm(incoming.tag);
+  const matchIdxs = existing
+    .map((m, i) => ({ m, i }))
+    .filter(({ m }) => m.memberType === incoming.memberType && norm(m.tag) === tagKey);
+
+  if (matchIdxs.length === 0) return { action: 'add', member: incoming };
+
+  // Prefer updating the first matching member while preserving its plan count, gridLocation & length
+  const { m, i } = matchIdxs[0];
+  const patch: Partial<ExtractedMember> = {};
+  if (incoming.width > 0) patch.width = incoming.width;
+  if (incoming.depth > 0) patch.depth = incoming.depth;
+  if (incoming.topRebar) patch.topRebar = incoming.topRebar;
+  if (incoming.bottomRebar) patch.bottomRebar = incoming.bottomRebar;
+  if (incoming.stirrupRebar) patch.stirrupRebar = incoming.stirrupRebar;
+  // Only overwrite length if the existing member has none (never clobber a plan/grid span with side-view crop)
+  if (!(m.length > 0) && incoming.length > 0) patch.length = incoming.length;
+
+  const prevEv = m.provenance?.evidence || [];
+  const nextEv = incoming.provenance?.evidence || [];
+  patch.provenance = {
+    confidence: Math.max(m.provenance?.confidence ?? 0.7, incoming.provenance?.confidence ?? 0.8),
+    fieldSources: {
+      ...(m.provenance?.fieldSources || {}),
+      ...(incoming.width > 0 ? { width: 'drawing' as const } : {}),
+      ...(incoming.depth > 0 ? { depth: 'drawing' as const } : {}),
+      ...(!(m.length > 0) && incoming.length > 0 ? { length: 'drawing' as const } : {}),
+    },
+    evidence: [...prevEv, ...nextEv.filter(ne => !prevEv.some(pe => pe.page === ne.page && pe.label === ne.label))],
+  };
+  return { action: 'update', index: i, patch };
 }
 
 /**
- * Ultra-fast (<150ms, <30 MB RAM) deterministic extraction using sheetReader + barNotation + sheetMerge:
- * - Digital PDF pages -> pageTextToOcr -> readSheet -> mergeSheetReadings (reads grids, spans, sections, rebar!)
- * - Built-in datasets with cachedOcr -> readSheet -> mergeSheetReadings (<30ms!)
- * - Scanned PDFs -> opens immediately into CAD Gridline + On-Demand ROI Crop OCR workspace (zero full-page OCR!)
+ * Pure helper: collapse duplicate members when the same tag appears in both
+ * Top View (plan placement with grid) and Side/Section View (no grid, e.g. "น.X").
+ */
+export function dedupeTopAndSideViews(members: ExtractedMember[]): ExtractedMember[] {
+  const norm = (s: string) => s.trim().toUpperCase().replace(/\s+/g, '');
+  const hasGrid = (m: ExtractedMember) => !!(m.gridLocation && /[\/\-]/.test(m.gridLocation));
+  const out: ExtractedMember[] = [];
+  const byKey = new Map<string, number>();
+
+  for (const m of members) {
+    const k = `${m.memberType}:${norm(m.tag)}`;
+    const prevIdx = byKey.get(k);
+    if (prevIdx === undefined) {
+      byKey.set(k, out.length);
+      out.push(m);
+      continue;
+    }
+    const prev = out[prevIdx];
+    const prevIsPlan = hasGrid(prev);
+    const curIsPlan = hasGrid(m);
+    // Two distinct plan grid locations are separate physical members — NEVER merge them!
+    if (prevIsPlan && curIsPlan && prev.gridLocation !== m.gridLocation) {
+      out.push(m);
+      continue;
+    }
+    // Otherwise merge side/detail view into the plan member so it is counted ONCE
+    const base = prevIsPlan ? prev : curIsPlan ? m : prev;
+    const detail = base === prev ? m : prev;
+    const mergedEv = [
+      ...(base.provenance?.evidence || []),
+      ...(detail.provenance?.evidence || []).filter(
+        de => !(base.provenance?.evidence || []).some(be => be.page === de.page && be.label === de.label),
+      ),
+    ];
+    out[prevIdx] = {
+      ...base,
+      width: base.width > 0 ? base.width : detail.width,
+      depth: base.depth > 0 ? base.depth : detail.depth,
+      length: base.length > 0 ? base.length : detail.length,
+      topRebar: base.topRebar || detail.topRebar,
+      bottomRebar: base.bottomRebar || detail.bottomRebar,
+      stirrupRebar: base.stirrupRebar || detail.stirrupRebar,
+      provenance: {
+        confidence: Math.max(base.provenance?.confidence ?? 0.7, detail.provenance?.confidence ?? 0.7),
+        fieldSources: { ...(detail.provenance?.fieldSources || {}), ...(base.provenance?.fieldSources || {}) },
+        evidence: mergedEv,
+      },
+    };
+  }
+  return out;
+}
+
+/** Map sheet_type -> concise Thai label for Page Selector & Review Workspace. */
+export const SHEET_TYPE_LABEL_TH: Record<string, string> = {
+  footing_plan: 'แปลนฐานราก',
+  framing_plan: 'แปลนคาน/พื้น',
+  slab_plan: 'แปลนพื้น',
+  section_detail: 'แบบขยาย',
+  building_section: 'รูปตัดอาคาร',
+  general_notes: 'รายการประกอบแบบ',
+  drawing_index: 'สารบัญแบบ',
+};
+
+export const isPlanSheetType = (t?: string) => t === 'footing_plan' || t === 'framing_plan' || t === 'slab_plan';
+
+// Single reusable offscreen canvas for low-RAM sequential OCR (never allocates 30 full canvases at once)
+let reusableOcrCanvas: HTMLCanvasElement | null = null;
+
+/** Run lightweight local Tesseract OCR on a single scanned PDF page (capped at 2000px to stay light on 4GB RAM). */
+async function ocrScannedPageLight(doc: PdfDoc, page: number, signal?: AbortSignal): Promise<PageOcr> {
+  if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
+  const pg = await doc.getPage(page);
+  const vp1 = pg.getViewport({ scale: 1 });
+  const maxDim = Math.max(vp1.width, vp1.height);
+  const scale = Math.min(2000 / Math.max(1, maxDim), 200 / 72);
+  const vp = pg.getViewport({ scale });
+  const cw = Math.max(16, Math.ceil(vp.width));
+  const ch = Math.max(16, Math.ceil(vp.height));
+
+  if (!reusableOcrCanvas) reusableOcrCanvas = document.createElement('canvas');
+  const canvas = reusableOcrCanvas;
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, cw, ch);
+  await pg.render({ canvasContext: ctx, viewport: vp } as any).promise;
+  pg.cleanup();
+
+  // Light binarization / contrast stretch (speeds up Tesseract LSTM and improves thin CAD line text)
+  const img = ctx.getImageData(0, 0, cw, ch);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    const v = g < 190 ? Math.max(0, (g - 35) * 1.2) : 255;
+    d[i] = d[i + 1] = d[i + 2] = v;
+  }
+  ctx.putImageData(img, 0, 0);
+
+  const worker = await getTessWorker();
+  if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
+  const { data } = await worker.recognize(canvas, {}, { tsv: true, blocks: true });
+  const words: PageOcr['words'] = [];
+  for (const b of data.blocks || []) {
+    for (const para of b.paragraphs || []) {
+      for (const line of para.lines || []) {
+        for (const w of line.words || []) {
+          const text = (w.text || '').trim();
+          if (!text || !w.bbox) continue;
+          const x0 = Math.max(0, Math.min(1, w.bbox.x0 / cw));
+          const y0 = Math.max(0, Math.min(1, w.bbox.y0 / ch));
+          const x1 = Math.max(0, Math.min(1, w.bbox.x1 / cw));
+          const y1 = Math.max(0, Math.min(1, w.bbox.y1 / ch));
+          const vertical = (y1 - y0) * ch > (x1 - x0) * cw * 1.3 && text.length > 1;
+          words.push({ text, x0, y0, x1, y1, vertical, conf: Math.round(w.confidence || 0) });
+        }
+      }
+    }
+  }
+  // Free canvas buffer immediately after OCR so RAM stays flat on low-spec PCs
+  canvas.width = 1;
+  canvas.height = 1;
+  return { page, width: cw, height: ch, words };
+}
+
+/**
+ * Full-Accuracy Lightweight Pipeline (0 MB ONNX/Paddle, <60 MB RAM peak, non-blocking):
+ * - Digital PDF pages -> pageTextToOcr (<2ms/page)
+ * - Built-in datasets with cachedOcr -> instant (<5ms/page)
+ * - Scanned PDFs -> IndexedDB cache (<5ms/page) OR local Tesseract (capped 2000px, single reusable canvas)
+ * - All pages -> sheetReader (separates plans vs section details) -> mergeSheetReadings -> dedupeTopAndSideViews
  */
 export async function extractLitePages(
   doc: PdfDoc,
   selectedPages: number[],
   fileName: string,
-  opts?: { cachedOcr?: PageOcr[]; cachedBoqOcr?: PageText[]; footingVariant?: string },
+  opts?: {
+    cachedOcr?: PageOcr[];
+    cachedBoqOcr?: PageText[];
+    footingVariant?: string;
+    fileHash?: string;
+    skipScanOcr?: boolean;
+    abortSignal?: AbortSignal;
+  },
   onProgress?: (message: string, frac: number) => void,
 ): Promise<LiteExtractionResult> {
   const t0 = performance.now();
   const pages = selectedPages.length ? selectedPages : Array.from({ length: doc.numPages }, (_, i) => i + 1);
   const texts: PageText[] = [];
   for (let i = 0; i < pages.length; i++) {
+    if (opts?.abortSignal?.aborted) throw new DOMException('aborted', 'AbortError');
     const p = pages[i];
-    onProgress?.(`อ่านโครงสร้างหน้า ${p} (${i + 1}/${pages.length})…`, (i + 1) / (pages.length + 2));
+    onProgress?.(`ตรวจโครงสร้างหน้า ${p} (${i + 1}/${pages.length})…`, 0.05 + 0.15 * ((i + 1) / pages.length));
     const pg = await doc.getPage(p);
     texts.push(toPageText(p, pg.getViewport({ scale: 1 }), (await pg.getTextContent()) as any));
     pg.cleanup();
@@ -398,29 +579,71 @@ export async function extractLitePages(
     ? { fileName, variants: Object.keys(boqTotals), structuralByVariant: boqTotals, warnings: boqParsed.warnings }
     : null;
 
-  // 2. Build PageOcr inputs (cached dataset OCR or digital PDF vector text)
-  const ocrInputs: PageOcr[] = opts?.cachedOcr?.length
-    ? opts.cachedOcr.filter(o => pages.includes(o.page))
-    : texts.filter(t => t.items.length >= 6).map(t => pageTextToOcr(t, t.width || 1000, t.height || 700));
+  // 2. Build PageOcr inputs (cached dataset OCR -> vector text -> IndexedDB OCR cache -> light local Tesseract)
+  const ocrInputs: PageOcr[] = [];
+  let ocrPagesRead = 0;
+  let cachedPagesHit = 0;
+  const boqPageSet = new Set(boqParsed.lines.map(l => l.page));
+
+  if (opts?.cachedOcr?.length) {
+    for (const o of opts.cachedOcr) {
+      if (pages.includes(o.page)) { ocrInputs.push(o); cachedPagesHit++; }
+    }
+  } else {
+    for (let i = 0; i < texts.length; i++) {
+      if (opts?.abortSignal?.aborted) throw new DOMException('aborted', 'AbortError');
+      const t = texts[i];
+      if (boqPageSet.has(t.page)) continue;
+      if (t.items.length >= 6) {
+        ocrInputs.push(pageTextToOcr(t, t.width || 1000, t.height || 700));
+        continue;
+      }
+      if (opts?.skipScanOcr) continue;
+      const cacheKey = opts?.fileHash ? `${opts.fileHash}#p${t.page}` : undefined;
+      if (cacheKey && ocrCacheStore) {
+        try {
+          const hit = await ocrCacheStore.get(cacheKey);
+          if (hit && hit.words?.length) {
+            ocrInputs.push(hit);
+            cachedPagesHit++;
+            onProgress?.(`ใช้ผลอ่านเดิมหน้า ${t.page} (${i + 1}/${texts.length})…`, 0.2 + 0.65 * ((i + 1) / texts.length));
+            continue;
+          }
+        } catch { /* ignore cache read errors */ }
+      }
+      onProgress?.(`อ่านแบบสแกนหน้า ${t.page} (${i + 1}/${texts.length}) ด้วย OCR เบา…`, 0.2 + 0.65 * ((i + 1) / texts.length));
+      // Yield to browser paint so UI stays smooth on low-spec CPUs
+      await new Promise(r => setTimeout(r, 0));
+      const ocr = await ocrScannedPageLight(doc, t.page, opts?.abortSignal);
+      ocrPagesRead++;
+      ocrInputs.push(ocr);
+      if (cacheKey && ocrCacheStore && ocr.words.length) {
+        ocrCacheStore.put(cacheKey, ocr).catch(() => {});
+      }
+    }
+  }
+
+  onProgress?.('แยกแปลน / แบบขยาย และรวมรายการชิ้นส่วน…', 0.92);
 
   // 3. Parse structural general notes (f'c, fy, covering)
   const notes = extractStructuralNotesFromWords(ocrInputs.map(p => ({ page: p.page, words: p.words })));
   const materialSpecs: Partial<MaterialSpecs> | undefined =
     notes.evidenceSnippets.length ? applyGeneralNotesToSpecs(DEFAULT_MATERIAL_SPECS, notes) : undefined;
 
-  // 4. Run 20ms deterministic sheetReader + sheetMerge (plans + grids + section details + rebar!)
+  // 4. Run 20ms deterministic sheetReader + sheetMerge (plans vs details, grids, spans, rebar)
   const readings: SheetReading[] = ocrInputs.length ? readSheets(ocrInputs).readings : [];
   const merged = readings.length
     ? mergeSheetReadings(readings, fileName, { ...DEFAULT_MERGE_ASSUMPTIONS, ...(opts?.footingVariant ? { footingVariant: opts.footingVariant } : {}) })
     : { members: [], completeness: [], notes: [] };
 
+  const dedupedMembers = dedupeTopAndSideViews(merged.members);
   const warnings: string[] = [...(merged.notes || [])];
-  if (!hasTextLayer && !opts?.cachedOcr?.length) {
-    warnings.push('ไฟล์นี้เป็นภาพสแกน — ใช้ "ลากครอบแถวบับเบิล" เพื่อสร้างผังกริด และ "ครอบอ่าน OCR" เฉพาะตารางแบบขยายที่ต้องการได้ทันที');
+  if (!hasTextLayer && !opts?.cachedOcr?.length && ocrPagesRead === 0 && cachedPagesHit === 0) {
+    warnings.push('ไฟล์นี้เป็นภาพสแกน — ใช้ "ลากครอบแถวบับเบิล" เพื่อสร้างผังกริด และ "ครอบอ่าน OCR" เฉพาะตารางแบบขยายได้ทันที');
   }
 
   return {
-    members: merged.members,
+    members: dedupedMembers,
     readings,
     completeness: merged.completeness,
     pageCount: doc.numPages,
@@ -428,7 +651,9 @@ export async function extractLitePages(
     boq,
     warnings,
     elapsedMs: Math.round(performance.now() - t0),
-    hasTextLayer: hasTextLayer || !!opts?.cachedOcr?.length,
+    hasTextLayer: hasTextLayer || !!opts?.cachedOcr?.length || ocrPagesRead > 0 || cachedPagesHit > 0,
+    ocrPagesRead,
+    cachedPagesHit,
   };
 }
 

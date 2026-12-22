@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyPageTextFast, parseMemberFromText, parseMembersFromText, parsePageSpec } from './litePipeline.ts';
+import {
+  classifyPageTextFast,
+  dedupeTopAndSideViews,
+  isPlanSheetType,
+  mergeCroppedMemberIntoExisting,
+  parseMemberFromText,
+  parseMembersFromText,
+  parsePageSpec,
+} from './litePipeline.ts';
 import type { PageText } from './types.ts';
 
 const mkPage = (page: number, text: string): PageText => ({
@@ -59,4 +67,38 @@ test('parseMembersFromText extracts multiple rows from a single cropped schedule
 test('parsePageSpec parses ranges and singles cleanly', () => {
   assert.deepEqual(parsePageSpec('1, 3-5, 2', 10), [1, 2, 3, 4, 5]);
   assert.deepEqual(parsePageSpec(undefined, 3), [1, 2, 3]);
+});
+
+test('dedupeTopAndSideViews merges side/detail view into top view plan member without double counting', () => {
+  const planB1 = {
+    tag: 'B1', memberType: 'BEAM' as const, width: 0, depth: 0, length: 4.0, count: 1, unit: 'm',
+    gridLocation: '1/A-2/A', level: 'ชั้น 1',
+    provenance: { confidence: 0.9, fieldSources: { length: 'grid' as const }, evidence: [{ page: 4, label: 'แปลนคาน', method: 'vision' as const }] },
+  };
+  const planB1OtherSpan = {
+    ...planB1, gridLocation: '2/A-3/A', length: 3.0,
+  };
+  const sectionB1 = {
+    tag: 'B1', memberType: 'BEAM' as const, width: 0.2, depth: 0.4, length: 0, count: 1, unit: 'm',
+    gridLocation: 'น.9', level: 'ชั้น 1', topRebar: '2-DB16', bottomRebar: '3-DB12', stirrupRebar: 'RB6@0.15',
+    provenance: { confidence: 0.85, fieldSources: { width: 'drawing' as const, depth: 'drawing' as const }, evidence: [{ page: 9, label: 'แบบขยาย', method: 'vision' as const }] },
+  };
+  const deduped = dedupeTopAndSideViews([planB1, planB1OtherSpan, sectionB1]);
+  assert.equal(deduped.length, 2, 'Two distinct plan spans stay separate; side/detail view merges into plan member');
+  assert.equal(deduped[0].width, 0.2);
+  assert.equal(deduped[0].depth, 0.4);
+  assert.equal(deduped[0].length, 4.0);
+  assert.equal(deduped[0].topRebar, '2-DB16');
+  assert.equal(deduped[0].provenance?.evidence.length, 2);
+
+  // mergeCroppedMemberIntoExisting updates existing tag instead of adding duplicate
+  const res = mergeCroppedMemberIntoExisting([planB1], sectionB1);
+  assert.equal(res.action, 'update');
+  if (res.action === 'update') {
+    assert.equal(res.patch.width, 0.2);
+    assert.equal(res.patch.depth, 0.4);
+    assert.equal(res.patch.length, undefined, 'Never clobber existing plan span length');
+  }
+  assert.equal(isPlanSheetType('framing_plan'), true);
+  assert.equal(isPlanSheetType('section_detail'), false);
 });
