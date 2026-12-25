@@ -129,17 +129,16 @@ export function classifyPageTextFast(pt: PageText, isBoqPage: boolean): FastPage
   return classifySheetCodeText(pt.page, full);
 }
 
-// Local eng-only whitelist worker from public/tesseract/ (never hits CDN)
+// Local eng+tha sparse-text worker from public/tesseract/ (never hits CDN)
+// Reads both English sheet codes (S-01, A-01) and Thai title-block headers (โครงสร้าง, ฐานราก, รูปด้าน)
 // Freed via terminateCodeWorker() once PageSelector closes so 4GB RAM machines stay light.
 let codeWorkerPromise: Promise<any> | null = null;
 async function getCodeWorker() {
   if (!codeWorkerPromise) {
     codeWorkerPromise = (async () => {
       const { createWorker } = await import('tesseract.js');
-      const w = await createWorker('eng', 1, localTessOpts());
+      const w = await createWorker('eng+tha', 1, localTessOpts());
       await w.setParameters({
-        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-/',
-        // PSM 11 (SPARSE_TEXT) finds isolated sheet codes inside title-block boxes faster & more accurately
         tessedit_pageseg_mode: '11' as any,
       });
       return w;
@@ -163,16 +162,16 @@ export async function terminateCodeWorker() {
 
 let reusableCornerCanvas: HTMLCanvasElement | null = null;
 
-/** Render ONLY the bottom-right 24%×28% title-block corner at 150 DPI into a reused canvas (low RAM, ~3% of page pixels). */
+/** Render ONLY the bottom-right 28%×32% title-block corner at 180 DPI into a reused canvas (low RAM, ~6% of page pixels). */
 async function classifyScannedCornerFast(doc: PdfDoc, page: number): Promise<FastPageClass> {
   if (typeof document === 'undefined') return { page, skip: false, reason: 'หน้าสแกน' };
   const pg = await doc.getPage(page);
-  const scale = 150 / 72;
+  const scale = 180 / 72;
   const vp = pg.getViewport({ scale });
-  const cx = Math.floor(vp.width * 0.76);
-  const cy = Math.floor(vp.height * 0.72);
-  const cw = Math.max(60, Math.min(640, Math.ceil(vp.width - cx)));
-  const ch = Math.max(40, Math.min(480, Math.ceil(vp.height - cy)));
+  const cx = Math.floor(vp.width * 0.72);
+  const cy = Math.floor(vp.height * 0.68);
+  const cw = Math.max(80, Math.min(800, Math.ceil(vp.width - cx)));
+  const ch = Math.max(60, Math.min(600, Math.ceil(vp.height - cy)));
 
   if (!reusableCornerCanvas) reusableCornerCanvas = document.createElement('canvas');
   const canvas = reusableCornerCanvas;
@@ -215,7 +214,7 @@ export async function classifyPagesFast(
   signal?: AbortSignal,
   fileHash?: string,
 ): Promise<Record<number, FastPageClass>> {
-  const memoKey = fileHash ? `structboq_sort::${fileHash}` : '';
+  const memoKey = fileHash ? `structboq_sort_v2::${fileHash}` : '';
   let memo: Record<number, FastPageClass> = {};
   if (memoKey) {
     try {
@@ -556,7 +555,7 @@ async function acquireScanPool(n: number): Promise<ScanWorker[]> {
   const needed = n - scanPool.length;
   const created = await Promise.all(
     Array.from({ length: needed }, async () => {
-      const w = (await createWorker('eng', 1, opts)) as unknown as ScanWorker;
+      const w = (await createWorker('eng+tha', 1, opts)) as unknown as ScanWorker;
       await w.setParameters({ tessedit_pageseg_mode: '11' as any });
       return w;
     }),
@@ -572,7 +571,7 @@ export async function terminateScanPool() {
 }
 
 /**
- * Render one scanned PDF page (capped 1450px = 2x fewer pixels than 2000px),
+ * Render one scanned PDF page (capped 2200px / 220 DPI so 2mm drawing tags & rebar notes stay crisp),
  * skip photos/3D renders in 0.3ms, auto-trim empty white margins, and OCR with the assigned worker.
  */
 async function ocrScannedPageLight(doc: PdfDoc, page: number, worker: ScanWorker, signal?: AbortSignal): Promise<PageOcr> {
@@ -580,7 +579,7 @@ async function ocrScannedPageLight(doc: PdfDoc, page: number, worker: ScanWorker
   const pg = await doc.getPage(page);
   const vp1 = pg.getViewport({ scale: 1 });
   const maxDim = Math.max(vp1.width, vp1.height);
-  const scale = Math.min(1450 / Math.max(1, maxDim), 150 / 72);
+  const scale = Math.min(2200 / Math.max(1, maxDim), 220 / 72);
   const vp = pg.getViewport({ scale });
   const cw = Math.max(16, Math.ceil(vp.width));
   const ch = Math.max(16, Math.ceil(vp.height));
@@ -730,7 +729,7 @@ export async function extractLitePages(
         continue;
       }
       if (opts?.skipScanOcr) continue;
-      const cacheKey = opts?.fileHash ? `${opts.fileHash}#p${t.page}` : undefined;
+      const cacheKey = opts?.fileHash ? `${opts.fileHash}#v2p${t.page}` : undefined;
       if (cacheKey && ocrCacheStore) {
         try {
           const hit = await ocrCacheStore.get(cacheKey);

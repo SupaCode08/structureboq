@@ -87,11 +87,24 @@ const Thumb: React.FC<{
       </span>
       {tag && (
         <span
-          className={`text-xs truncate max-w-full ${tag.skip ? 'text-slate-400' : tag.sheetId ? 'text-emerald-600' : 'text-amber-600'}`}
-          title={tag.reason ?? (tag.sheetId ? undefined : 'อ่านมุมกระดาษไม่ออก — โหมดอัตโนมัติจะอ่านหน้านี้เต็มหน้า')}
+          className={`text-xs truncate max-w-full ${
+            tag.reason === CORNER_OCR_FAILED
+              ? 'text-rose-600'
+              : tag.skip
+                ? 'text-slate-400'
+                : tag.sheetId
+                  ? 'text-emerald-600 font-medium'
+                  : 'text-slate-500'
+          }`}
+          title={tag.reason ?? (tag.sheetId ? undefined : 'ไม่พบรหัสแผ่นที่มุมขวา — เลือกเองได้')}
         >
-          {/* no sheet code read: the sort could not decide, so it is not called structural; a reason here means the OCR itself failed */}
-          {tag.skip ? (tag.sheetId ?? 'ข้าม') : tag.sheetId ? `โครงสร้าง ${tag.sheetId}` : tag.reason ? 'OCR ล้มเหลว' : 'ไม่แน่ใจ'}
+          {tag.reason === CORNER_OCR_FAILED
+            ? 'อ่านมุมไม่ได้'
+            : tag.skip
+              ? (tag.sheetId ?? 'ข้าม')
+              : tag.sheetId
+                ? (tag.sheetId === 'โครงสร้าง' ? 'โครงสร้าง' : `โครงสร้าง ${tag.sheetId}`)
+                : 'เลือกเองได้'}
         </span>
       )}
     </label>
@@ -106,11 +119,13 @@ export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onRea
   const [sorted, setSorted] = useState<Record<number, { sheetId?: string; skip: boolean; reason?: string }>>({});
   const [sortDone, setSortDone] = useState(false);
   const live = useRef(true);
+  const userTouched = useRef(false);
   const enqueue = useRenderQueue();
 
   // a new file (by its bytes) opens its own document and starts with nothing selected
   useEffect(() => {
     live.current = true;
+    userTouched.current = false;
     const ac = new AbortController();
     let opened: PdfDoc | null = null;
     setDoc(null); setError(''); setSel(null); setRestored(false);
@@ -146,52 +161,60 @@ export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onRea
     return () => { live.current = false; ac.abort(); if (opened) void opened.destroy(); };
   }, [file, fileHash]);
 
+  const structuralPages = Object.entries(sorted).filter(([, v]) => !v.skip && v.sheetId).map(([p]) => Number(p));
+
+  // Auto-select detected structural sheets once classification finishes (if user has not clicked manually)
+  useEffect(() => {
+    if (sortDone && !userTouched.current && !restored && structuralPages.length > 0) {
+      setSel(prev => (prev ? selectOnly(prev, structuralPages) : prev));
+    }
+  }, [sortDone, restored, structuralPages.length]); // eslint-disable-line react-hooks/exhaustive-deps
+
   if (error) return <div className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">{error} <button className="underline ml-2" onClick={onCancel}>เลือกไฟล์อื่น</button></div>;
   if (!doc || !sel) return <div className="rounded-lg border border-slate-200 p-6 text-center text-sm text-slate-600"><Loader2 className="w-5 h-5 mx-auto mb-2 animate-spin text-blue-600" />กำลังเปิด {file.name}…</div>;
 
   const btn = 'px-2.5 py-1 rounded-md border border-slate-300 text-sm hover:bg-slate-50';
-  const structuralPages = Object.entries(sorted).filter(([, v]) => !v.skip && v.sheetId).map(([p]) => Number(p));
   const ocrFailed = Object.values(sorted).filter(v => v.reason === CORNER_OCR_FAILED);
+
   return (
     <div data-page-selector={fileHash} className="space-y-3">
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <span className="font-medium text-slate-900">{file.name}</span>
         <span className="text-slate-500">พบ {sel.totalPages} หน้า</span>
         <span className="ml-auto flex gap-1.5">
-          <button type="button" className={btn} onClick={() => { setRestored(false); setSel(selectAll(sel)); }}>เลือกทั้งหมด</button>
-          <button type="button" className={btn} onClick={() => { setRestored(false); setSel(deselectAll(sel)); }}>ไม่เลือก</button>
-          <button type="button" className={btn} onClick={() => { setRestored(false); setSel(invert(sel)); }}>สลับ</button>
+          {structuralPages.length > 0 && (
+            <button
+              type="button"
+              className="px-2.5 py-1 rounded-md border border-emerald-400 bg-emerald-50 text-emerald-800 text-sm font-medium hover:bg-emerald-100"
+              onClick={() => { userTouched.current = true; setRestored(false); setSel(selectOnly(sel, structuralPages)); }}
+            >
+              เลือกเฉพาะโครงสร้าง ({structuralPages.length} หน้า)
+            </button>
+          )}
+          <button type="button" className={btn} onClick={() => { userTouched.current = true; setRestored(false); setSel(selectAll(sel)); }}>เลือกทั้งหมด</button>
+          <button type="button" className={btn} onClick={() => { userTouched.current = true; setRestored(false); setSel(deselectAll(sel)); }}>ไม่เลือก</button>
+          <button type="button" className={btn} onClick={() => { userTouched.current = true; setRestored(false); setSel(invert(sel)); }}>สลับ</button>
         </span>
       </div>
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 max-h-[60vh] overflow-y-auto pr-1">
         {Array.from({ length: sel.totalPages }, (_, i) => i + 1).map(p => (
-          <Thumb key={`${fileHash}:${p}`} doc={doc} page={p} checked={sel.selectedPages.includes(p)} onToggle={() => { setRestored(false); setSel(s => toggle(s!, p)); }} enqueue={enqueue} alive={() => live.current} tag={sorted[p]} />
+          <Thumb key={`${fileHash}:${p}`} doc={doc} page={p} checked={sel.selectedPages.includes(p)} onToggle={() => { userTouched.current = true; setRestored(false); setSel(s => toggle(s!, p)); }} enqueue={enqueue} alive={() => live.current} tag={sorted[p]} />
         ))}
       </div>
       <div className="flex flex-wrap items-center gap-2 text-sm">
-        <span data-selected-count className="text-slate-700">เลือกแล้ว {sel.selectedPages.length} / {sel.totalPages} หน้า</span>
-        {!sortDone ? (
-          <span className="text-xs text-slate-500">ระบบกำลังคัดหน้า… ({Object.keys(sorted).length}/{sel.totalPages})</span>
-        ) : (
-          <button
-            type="button"
-            className={`${btn} disabled:opacity-40`}
-            disabled={busy || structuralPages.length === 0}
-            onClick={() => { setRestored(false); setSel(selectOnly(sel, structuralPages)); }}
-          >
-            เลือกตามที่ระบบคัด ({structuralPages.length} หน้า)
-          </button>
+        <span data-selected-count className="text-slate-700 font-medium">เลือกแล้ว {sel.selectedPages.length} / {sel.totalPages} หน้า</span>
+        {!sortDone && (
+          <span className="text-xs text-slate-500">กำลังคัดหน้าโครงสร้าง… ({Object.keys(sorted).length}/{sel.totalPages})</span>
         )}
-        {ocrFailed.length > 0 && <span role="alert" className="text-xs text-rose-600">คัดหน้าไม่ได้ {ocrFailed.length} หน้า: {ocrFailed[0].reason}</span>}
-        {restored && <span data-selection-restored className="text-xs text-slate-500">(หน้าที่เลือกไว้ครั้งก่อนของไฟล์นี้ — แก้ได้)</span>}
+        {ocrFailed.length > 0 && <span role="alert" className="text-xs text-rose-600">อ่านมุมไม่ได้ {ocrFailed.length} หน้า</span>}
+        {restored && <span data-selection-restored className="text-xs text-slate-500">(จำหน้าที่เลือกไว้ครั้งก่อน)</span>}
         <span className="ml-auto flex flex-wrap gap-2">
           <button type="button" className={btn} onClick={onCancel} disabled={busy}>ยกเลิก</button>
           {onQuickOpen && (
-            <button type="button" className="px-2.5 py-1 rounded-md border border-amber-400 bg-amber-50 text-amber-900 text-sm font-medium hover:bg-amber-100" onClick={onQuickOpen} disabled={busy} title="เปิดแบบทันทีโดยไม่รัน OCR — เบาเครื่อง ตีผังกริดและวางชิ้นส่วนเองได้เลย">
-              เปิดแบบเร็ว (ไม่รัน OCR)
+            <button type="button" className={btn} onClick={onQuickOpen} disabled={busy} title="เปิดดูแบบทันทีโดยไม่รัน OCR — ตีผังกริดและครอบอ่านเฉพาะจุดเองได้">
+              เปิดดูแบบทันที (ไม่อ่าน OCR)
             </button>
           )}
-          <button type="button" className={btn} onClick={onReadAll} disabled={busy} title="ระบบหาแผ่นโครงสร้างเองจากทุกหน้า">อ่านทุกหน้า (หาแผ่นโครงสร้างเอง)</button>
           {onTrackGrid && (
             <button type="button" disabled={busy || !canProcess(sel)} onClick={() => { rememberSelection(browserStore(), sel); onTrackGrid(sel); }}
               className="px-2.5 py-1 rounded-md border border-blue-400 bg-blue-50 text-blue-800 text-sm font-medium hover:bg-blue-100 disabled:opacity-40">
@@ -199,7 +222,9 @@ export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onRea
             </button>
           )}
           <button type="button" disabled={busy || !canProcess(sel)} onClick={() => { rememberSelection(browserStore(), sel); onProcess(sel); }}
-            className="px-3 py-1 rounded-md bg-blue-600 text-white font-semibold disabled:opacity-40">ประมวลผลหน้าที่เลือก</button>
+            className="px-3.5 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white font-semibold disabled:opacity-40">
+            อ่านแบบที่เลือก ({sel.selectedPages.length} หน้า)
+          </button>
         </span>
       </div>
     </div>
