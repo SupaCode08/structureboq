@@ -11,7 +11,7 @@ import {
 } from '../engine/projectTools';
 import type { GridMode } from './PdfViewer';
 import type { CompletenessFinding, SheetReading } from '../engine/sheetMerge';
-import { isPlanSheetType, SHEET_TYPE_LABEL_TH } from '../pdf/litePipeline';
+import { isPlanSheetType, SHEET_TYPE_LABEL_TH } from '../pdf/liteHelpers';
 import type { ReviewLogEntry } from '../engine/reviewLog';
 import { FootingRebarSets } from './FootingRebarSets';
 import { SourceViewer } from './SourceViewer';

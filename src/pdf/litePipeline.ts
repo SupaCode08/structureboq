@@ -14,7 +14,10 @@ import { extractStructuralNotesFromWords, applyGeneralNotesToSpecs } from './str
 import { readSheets } from './sheetReader';
 import { barPhrases, formatBar } from './barNotation';
 import { CORNER_OCR_FAILED, memoizable, photoVerdict, sheetCodeVerdict, titleBlockVerdict } from './titleBlock';
-import type { PageOcr, PageText } from './types';
+import { indexedDbStore, isPlanSheetType, SHEET_TYPE_LABEL_TH, type KeyValueStore } from './liteHelpers';
+import type { OcrWord, PageOcr, PageText } from './types';
+
+export { indexedDbStore, isPlanSheetType, SHEET_TYPE_LABEL_TH, type KeyValueStore };
 
 export type PdfDoc = PDFDocumentProxy;
 
@@ -162,17 +165,7 @@ export async function terminateCodeWorker() {
 
 let reusableCornerCanvas: HTMLCanvasElement | null = null;
 
-/** Render ONLY the bottom-right 28%×32% title-block corner at 180 DPI into a reused canvas (low RAM, ~6% of page pixels). */
-async function classifyScannedCornerFast(doc: PdfDoc, page: number): Promise<FastPageClass> {
-  if (typeof document === 'undefined') return { page, skip: false, reason: 'หน้าสแกน' };
-  const pg = await doc.getPage(page);
-  const scale = 180 / 72;
-  const vp = pg.getViewport({ scale });
-  const cx = Math.floor(vp.width * 0.72);
-  const cy = Math.floor(vp.height * 0.68);
-  const cw = Math.max(80, Math.min(800, Math.ceil(vp.width - cx)));
-  const ch = Math.max(60, Math.min(600, Math.ceil(vp.height - cy)));
-
+async function ocrTitleCrop(pg: any, vp: any, cx: number, cy: number, cw: number, ch: number, worker: any): Promise<{ photo: boolean; text: string }> {
   if (!reusableCornerCanvas) reusableCornerCanvas = document.createElement('canvas');
   const canvas = reusableCornerCanvas;
   canvas.width = cw;
@@ -181,13 +174,11 @@ async function classifyScannedCornerFast(doc: PdfDoc, page: number): Promise<Fas
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, cw, ch);
   await pg.render({ canvasContext: ctx, viewport: vp, transform: [1, 0, 0, 1, -cx, -cy] } as any).promise;
-  pg.cleanup();
 
   const imgData = ctx.getImageData(0, 0, cw, ch);
   if (photoVerdict({ data: imgData.data, width: cw, height: ch, kind: 3 }, 1)) {
-    return { page, skip: true, reason: 'ภาพประกอบ/หน้าปก' };
+    return { photo: true, text: '' };
   }
-
   const d = imgData.data;
   for (let i = 0; i < d.length; i += 4) {
     const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
@@ -195,17 +186,50 @@ async function classifyScannedCornerFast(doc: PdfDoc, page: number): Promise<Fas
     d[i] = d[i + 1] = d[i + 2] = v;
   }
   ctx.putImageData(imgData, 0, 0);
-
-  const worker = await getCodeWorker();
   const { data } = await worker.recognize(canvas);
-  return classifySheetCodeText(page, (data.text || '').trim());
+  return { photo: false, text: (data.text || '').trim() };
+}
+
+/**
+ * Scan right-edge title block (x: 0.74..1.00, y: 0.45..1.00) at 180 DPI;
+ * if no sheet code/title found, fall back to bottom-center title strip (x: 0.22..0.76, y: 0.80..1.00).
+ */
+async function classifyScannedCornerFast(doc: PdfDoc, page: number): Promise<FastPageClass> {
+  if (typeof document === 'undefined') return { page, skip: false, reason: 'หน้าสแกน' };
+  const pg = await doc.getPage(page);
+  try {
+    const scale = 180 / 72;
+    const vp = pg.getViewport({ scale });
+    const worker = await getCodeWorker();
+
+    // Pass 1: Right-edge title block (sheet codes + vertical Thai drawing titles)
+    const rx = Math.floor(vp.width * 0.74);
+    const ry = Math.floor(vp.height * 0.45);
+    const rw = Math.max(80, Math.min(720, Math.ceil(vp.width - rx)));
+    const rh = Math.max(80, Math.min(920, Math.ceil(vp.height - ry)));
+    const r1 = await ocrTitleCrop(pg, vp, rx, ry, rw, rh, worker);
+    if (r1.photo) return { page, skip: true, reason: 'ภาพประกอบ/หน้าปก' };
+    const cls1 = classifySheetCodeText(page, r1.text);
+    if (cls1.sheetId || cls1.skip) return cls1;
+
+    // Pass 2: Bottom-center title strip (for drawings with centered Thai titles below the plan)
+    const bx = Math.floor(vp.width * 0.22);
+    const by = Math.floor(vp.height * 0.80);
+    const bw = Math.max(80, Math.min(820, Math.ceil(vp.width * 0.54)));
+    const bh = Math.max(60, Math.min(340, Math.ceil(vp.height - by)));
+    const r2 = await ocrTitleCrop(pg, vp, bx, by, bw, bh, worker);
+    if (r2.photo) return { page, skip: true, reason: 'ภาพประกอบ/หน้าปก' };
+    return classifySheetCodeText(page, `${r1.text}\n${r2.text}`.trim());
+  } finally {
+    pg.cleanup();
+  }
 }
 
 /**
  * 2-Tier Fast Page Classifier with persistent memo cache:
  * - Tier 0 (<5ms total): localStorage memo by fileHash (never caches CORNER_OCR_FAILED)
  * - Tier 1 (<30ms total): native PDF vector text layer
- * - Tier 2 (scanned pages only): bottom-right corner strip + reused canvas + local eng sparse-text OCR, yielding between pages
+ * - Tier 2 (scanned pages only): right title-block + bottom-center fallback + local eng+tha sparse-text OCR
  */
 export async function classifyPagesFast(
   doc: PdfDoc,
@@ -214,7 +238,7 @@ export async function classifyPagesFast(
   signal?: AbortSignal,
   fileHash?: string,
 ): Promise<Record<number, FastPageClass>> {
-  const memoKey = fileHash ? `structboq_sort_v2::${fileHash}` : '';
+  const memoKey = fileHash ? `structboq_sort_v3::${fileHash}` : '';
   let memo: Record<number, FastPageClass> = {};
   if (memoKey) {
     try {
@@ -518,18 +542,115 @@ export function dedupeTopAndSideViews(members: ExtractedMember[]): ExtractedMemb
   return out;
 }
 
-/** Map sheet_type -> concise Thai label for Page Selector & Review Workspace. */
-export const SHEET_TYPE_LABEL_TH: Record<string, string> = {
-  footing_plan: 'แปลนฐานราก',
-  framing_plan: 'แปลนคาน/พื้น',
-  slab_plan: 'แปลนพื้น',
-  section_detail: 'แบบขยาย',
-  building_section: 'รูปตัดอาคาร',
-  general_notes: 'รายการประกอบแบบ',
-  drawing_index: 'สารบัญแบบ',
-};
+/**
+ * Pure ~3ms raster line extractor from binarized RGBA pixels:
+ * recovers normalized horizontal (hsegs: [x0, y, x1]) and vertical (vsegs: [x, y0, y1])
+ * structural grid/box lines so sheetReader.ts works on scanned drawings like vector PDFs.
+ */
+export function extractLineSegmentsFromBinarized(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  maxPerAxis = 350,
+): { hsegs: [number, number, number][]; vsegs: [number, number, number][] } {
+  const minH = Math.max(24, Math.floor(w * 0.035));
+  const minV = Math.max(24, Math.floor(h * 0.035));
+  const isDark = (x: number, y: number) => rgba[(y * w + x) * 4] < 140;
 
-export const isPlanSheetType = (t?: string) => t === 'footing_plan' || t === 'framing_plan' || t === 'slab_plan';
+  const rawH: [number, number, number][] = [];
+  for (let y = 0; y < h; y += 2) {
+    let runStart = -1;
+    let gap = 0;
+    for (let x = 0; x < w; x++) {
+      if (isDark(x, y)) {
+        if (runStart < 0) runStart = x;
+        gap = 0;
+      } else if (runStart >= 0) {
+        gap++;
+        if (gap > 2) {
+          const runEnd = x - gap;
+          if (runEnd - runStart >= minH) rawH.push([runStart, y, runEnd]);
+          runStart = -1;
+          gap = 0;
+        }
+      }
+    }
+    if (runStart >= 0 && w - 1 - runStart >= minH) rawH.push([runStart, y, w - 1]);
+  }
+
+  const rawV: [number, number, number][] = [];
+  for (let x = 0; x < w; x += 2) {
+    let runStart = -1;
+    let gap = 0;
+    for (let y = 0; y < h; y++) {
+      if (isDark(x, y)) {
+        if (runStart < 0) runStart = y;
+        gap = 0;
+      } else if (runStart >= 0) {
+        gap++;
+        if (gap > 2) {
+          const runEnd = y - gap;
+          if (runEnd - runStart >= minV) rawV.push([x, runStart, runEnd]);
+          runStart = -1;
+          gap = 0;
+        }
+      }
+    }
+    if (runStart >= 0 && h - 1 - runStart >= minV) rawV.push([x, runStart, h - 1]);
+  }
+
+  // Collapse thick lines (adjacent scan rows/cols within 3px with overlapping spans)
+  const mergedH: [number, number, number][] = [];
+  for (const seg of rawH) {
+    const prev = mergedH.find(m => Math.abs(m[1] - seg[1]) <= 3 && seg[0] <= m[2] + 4 && seg[2] >= m[0] - 4);
+    if (prev) {
+      prev[0] = Math.min(prev[0], seg[0]);
+      prev[2] = Math.max(prev[2], seg[2]);
+    } else {
+      mergedH.push([...seg]);
+    }
+  }
+  const mergedV: [number, number, number][] = [];
+  for (const seg of rawV) {
+    const prev = mergedV.find(m => Math.abs(m[0] - seg[0]) <= 3 && seg[1] <= m[2] + 4 && seg[2] >= m[1] - 4);
+    if (prev) {
+      prev[1] = Math.min(prev[1], seg[1]);
+      prev[2] = Math.max(prev[2], seg[2]);
+    } else {
+      mergedV.push([...seg]);
+    }
+  }
+
+  mergedH.sort((a, b) => (b[2] - b[0]) - (a[2] - a[0]));
+  mergedV.sort((a, b) => (b[2] - b[1]) - (a[2] - a[1]));
+
+  return {
+    hsegs: mergedH.slice(0, maxPerAxis).map(([x0, y, x1]) => [x0 / w, y / h, x1 / w]),
+    vsegs: mergedV.slice(0, maxPerAxis).map(([x, y0, y1]) => [x / w, y0 / h, y1 / h]),
+  };
+}
+
+/** Deduplicate OCR words read twice in 4% tile overlap seams, keeping the higher-confidence word. */
+export function dedupeTiledWords(words: OcrWord[]): OcrWord[] {
+  const out: OcrWord[] = [];
+  for (const w of words) {
+    const wcx = (w.x0 + w.x1) / 2;
+    const wcy = (w.y0 + w.y1) / 2;
+    const norm = w.text.trim().toUpperCase();
+    const dupIdx = out.findIndex(o => {
+      if (o.text.trim().toUpperCase() !== norm) return false;
+      const ocx = (o.x0 + o.x1) / 2;
+      const ocy = (o.y0 + o.y1) / 2;
+      return Math.abs(ocx - wcx) < 0.012 && Math.abs(ocy - wcy) < 0.012;
+    });
+    if (dupIdx < 0) {
+      out.push(w);
+    } else if (w.conf > out[dupIdx].conf) {
+      out[dupIdx] = w;
+    }
+  }
+  return out;
+}
 
 // Adaptive eng-only worker pool: 2 workers on 4-core, 4 on 8-core+, 1 on <=4GB RAM low-spec PCs
 function optimalPoolSize(pageCount: number): number {
@@ -571,15 +692,16 @@ export async function terminateScanPool() {
 }
 
 /**
- * Render one scanned PDF page (capped 2200px / 220 DPI so 2mm drawing tags & rebar notes stay crisp),
- * skip photos/3D renders in 0.3ms, auto-trim empty white margins, and OCR with the assigned worker.
+ * Render one scanned PDF page (capped 2600px / 240 DPI so 2mm drawing tags & rebar notes stay crisp),
+ * skip photos/3D renders in 0.3ms, extract raster hsegs/vsegs in ~3ms,
+ * split tight ink area into 2x2 overlapping tiles, and OCR tiles in parallel across the worker pool.
  */
-async function ocrScannedPageLight(doc: PdfDoc, page: number, worker: ScanWorker, signal?: AbortSignal): Promise<PageOcr> {
+async function ocrScannedPageLight(doc: PdfDoc, page: number, workers: ScanWorker[], signal?: AbortSignal): Promise<PageOcr> {
   if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
   const pg = await doc.getPage(page);
   const vp1 = pg.getViewport({ scale: 1 });
   const maxDim = Math.max(vp1.width, vp1.height);
-  const scale = Math.min(2200 / Math.max(1, maxDim), 220 / 72);
+  const scale = Math.min(2600 / Math.max(1, maxDim), 240 / 72);
   const vp = pg.getViewport({ scale });
   const cw = Math.max(16, Math.ceil(vp.width));
   const ch = Math.max(16, Math.ceil(vp.height));
@@ -628,40 +750,73 @@ async function ocrScannedPageLight(doc: PdfDoc, page: number, worker: ScanWorker
     return { page, width: cw, height: ch, words: [] };
   }
 
-  // Crop to tight ink box (+8px pad) to cut Tesseract LSTM work by 25-40%
+  // Extract raster structural lines (~3ms) before releasing full-page canvas
+  const { hsegs, vsegs } = extractLineSegmentsFromBinarized(d, cw, ch);
+
+  // Tight ink box (+8px pad) split into 2x2 tiles (4% overlap) when large so 2mm labels are crisp
   const pad = 8;
   const rx = Math.max(0, minX - pad);
   const ry = Math.max(0, minY - pad);
   const rw = Math.min(cw - rx, maxX - rx + pad + 1);
   const rh = Math.min(ch - ry, maxY - ry + pad + 1);
-  const crop = document.createElement('canvas');
-  crop.width = rw;
-  crop.height = rh;
-  crop.getContext('2d')!.drawImage(canvas, rx, ry, rw, rh, 0, 0, rw, rh);
+
+  const cols = rw > 1300 ? 2 : 1;
+  const rows = rh > 1300 ? 2 : 1;
+  const ovX = cols > 1 ? Math.round(rw * 0.04) : 0;
+  const ovY = rows > 1 ? Math.round(rh * 0.04) : 0;
+  const tiles: { x: number; y: number; w: number; h: number; canvas: HTMLCanvasElement }[] = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const tx0 = rx + (c === 0 ? 0 : Math.floor(rw / 2) - ovX);
+      const tx1 = rx + (c === cols - 1 ? rw : Math.ceil(rw / 2) + ovX);
+      const ty0 = ry + (r === 0 ? 0 : Math.floor(rh / 2) - ovY);
+      const ty1 = ry + (r === rows - 1 ? rh : Math.ceil(rh / 2) + ovY);
+      const tw = Math.max(8, tx1 - tx0);
+      const th = Math.max(8, ty1 - ty0);
+      const tc = document.createElement('canvas');
+      tc.width = tw;
+      tc.height = th;
+      tc.getContext('2d')!.drawImage(canvas, tx0, ty0, tw, th, 0, 0, tw, th);
+      tiles.push({ x: tx0, y: ty0, w: tw, h: th, canvas: tc });
+    }
+  }
   canvas.width = 1;
   canvas.height = 1;
 
-  if (signal?.aborted) { crop.width = 1; crop.height = 1; throw new DOMException('aborted', 'AbortError'); }
-  const { data } = await worker.recognize(crop, {}, { blocks: true });
-  crop.width = 1;
-  crop.height = 1;
-
-  const words: PageOcr['words'] = [];
-  const rawWords: any[] = data.words?.length
-    ? data.words
-    : (data.blocks || []).flatMap((b: any) => (b.paragraphs || []).flatMap((p: any) => (p.lines || []).flatMap((l: any) => l.words || [])));
-
-  for (const w of rawWords) {
-    const text = (w.text || '').trim();
-    if (!text || !w.bbox || (w.confidence ?? 0) < 25) continue;
-    const x0 = Math.max(0, Math.min(1, (w.bbox.x0 + rx) / cw));
-    const y0 = Math.max(0, Math.min(1, (w.bbox.y0 + ry) / ch));
-    const x1 = Math.max(0, Math.min(1, (w.bbox.x1 + rx) / cw));
-    const y1 = Math.max(0, Math.min(1, (w.bbox.y1 + ry) / ch));
-    const vertical = (y1 - y0) * ch > (x1 - x0) * cw * 1.3 && text.length > 1;
-    words.push({ text, x0, y0, x1, y1, vertical, conf: Math.round(w.confidence || 0) });
+  const collected: OcrWord[] = [];
+  let nextTile = 0;
+  const runTileWorker = async (worker: ScanWorker) => {
+    while (nextTile < tiles.length) {
+      if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
+      const tile = tiles[nextTile++];
+      try {
+        const { data } = await worker.recognize(tile.canvas, {}, { blocks: true });
+        const rawWords: any[] = data.words?.length
+          ? data.words
+          : (data.blocks || []).flatMap((b: any) => (b.paragraphs || []).flatMap((p: any) => (p.lines || []).flatMap((l: any) => l.words || [])));
+        for (const w of rawWords) {
+          const text = (w.text || '').trim();
+          if (!text || !w.bbox || (w.confidence ?? 0) < 25) continue;
+          const x0 = Math.max(0, Math.min(1, (w.bbox.x0 + tile.x) / cw));
+          const y0 = Math.max(0, Math.min(1, (w.bbox.y0 + tile.y) / ch));
+          const x1 = Math.max(0, Math.min(1, (w.bbox.x1 + tile.x) / cw));
+          const y1 = Math.max(0, Math.min(1, (w.bbox.y1 + tile.y) / ch));
+          const vertical = (y1 - y0) * ch > (x1 - x0) * cw * 1.3 && text.length > 1;
+          collected.push({ text, x0, y0, x1, y1, vertical, conf: Math.round(w.confidence || 0) });
+        }
+      } finally {
+        tile.canvas.width = 1;
+        tile.canvas.height = 1;
+      }
+    }
+  };
+  try {
+    await Promise.all(workers.slice(0, Math.min(workers.length, tiles.length)).map(w => runTileWorker(w)));
+  } finally {
+    for (const t of tiles) { t.canvas.width = 1; t.canvas.height = 1; }
   }
-  return { page, width: cw, height: ch, words };
+
+  return { page, width: cw, height: ch, words: dedupeTiledWords(collected), hsegs, vsegs };
 }
 
 /**
@@ -729,7 +884,7 @@ export async function extractLitePages(
         continue;
       }
       if (opts?.skipScanOcr) continue;
-      const cacheKey = opts?.fileHash ? `${opts.fileHash}#v2p${t.page}` : undefined;
+      const cacheKey = opts?.fileHash ? `${opts.fileHash}#v3p${t.page}` : undefined;
       if (cacheKey && ocrCacheStore) {
         try {
           const hit = await ocrCacheStore.get(cacheKey);
@@ -744,18 +899,17 @@ export async function extractLitePages(
     }
 
     if (scanQueue.length > 0) {
-      const poolSize = optimalPoolSize(scanQueue.length);
-      onProgress?.(`เริ่มอ่านแบบสแกน ${scanQueue.length} หน้า (${poolSize} workers ขนาน)…`, 0.2);
+      // Each scanned page splits into up to 4 tiles, so even a 1-page drawing utilizes the full parallel pool
+      const poolSize = optimalPoolSize(scanQueue.length * 4);
+      onProgress?.(`เริ่มอ่านแบบสแกน ${scanQueue.length} หน้า (2×2 ชัดสูง · ${poolSize} workers)…`, 0.2);
       const workers = await acquireScanPool(poolSize);
-      let nextIdx = 0;
-      let done = 0;
-      const runWorker = async (worker: ScanWorker) => {
-        while (nextIdx < scanQueue.length) {
+      try {
+        for (let i = 0; i < scanQueue.length; i++) {
           if (opts?.abortSignal?.aborted) throw new DOMException('aborted', 'AbortError');
-          const job = scanQueue[nextIdx++];
+          const job = scanQueue[i];
           await new Promise(r => setTimeout(r, 0));
           try {
-            const ocr = await ocrScannedPageLight(doc, job.page, worker, opts?.abortSignal);
+            const ocr = await ocrScannedPageLight(doc, job.page, workers, opts?.abortSignal);
             ocrPagesRead++;
             ocrInputs.push(ocr);
             if (job.cacheKey && ocrCacheStore && ocr.words.length) {
@@ -763,15 +917,10 @@ export async function extractLitePages(
             }
           } catch (err) {
             if ((err as Error)?.name === 'AbortError' || opts?.abortSignal?.aborted) throw err;
-            // Isolate single-page OCR failures so remaining pages still complete cleanly
             ocrInputs.push({ page: job.page, width: 1000, height: 700, words: [] });
           }
-          done++;
-          onProgress?.(`อ่านแล้ว ${done}/${scanQueue.length} หน้า (${poolSize}x ขนาน)…`, 0.2 + 0.7 * (done / scanQueue.length));
+          onProgress?.(`อ่านแล้ว ${i + 1}/${scanQueue.length} หน้า (${poolSize}x ขนาน)…`, 0.2 + 0.7 * ((i + 1) / scanQueue.length));
         }
-      };
-      try {
-        await Promise.all(workers.map(w => runWorker(w)));
       } finally {
         ocrInputs.sort((a, b) => a.page - b.page);
         void terminateScanPool();
@@ -881,41 +1030,4 @@ export function parsePageSpec(spec: string | undefined, maxPages: number): numbe
     for (let p = Math.min(a, b); p <= Math.max(a, b); p++) out.add(p);
   }
   return [...out].sort((a, b) => a - b);
-}
-
-/** Minimal IndexedDB key-value store for autosave backups (returns null when unavailable). */
-export interface KeyValueStore<T> {
-  get: (key: string) => Promise<T | undefined>;
-  put: (key: string, value: T) => Promise<void>;
-  delete: (key: string) => Promise<void>;
-  keys: () => Promise<string[]>;
-}
-
-export function indexedDbStore<T>(dbName: string, storeName: string): KeyValueStore<T> | null {
-  if (typeof indexedDB === 'undefined') return null;
-  let dbp: Promise<IDBDatabase> | null = null;
-  const open = () => {
-    if (!dbp) {
-      dbp = new Promise((res, rej) => {
-        const req = indexedDB.open(dbName, 1);
-        req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains(storeName)) req.result.createObjectStore(storeName); };
-        req.onsuccess = () => res(req.result);
-        req.onerror = () => rej(req.error);
-      });
-    }
-    return dbp;
-  };
-  const run = <R>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<R>) =>
-    open().then(db => new Promise<R>((res, rej) => {
-      const tx = db.transaction(storeName, mode);
-      const req = fn(tx.objectStore(storeName));
-      req.onsuccess = () => res(req.result);
-      req.onerror = () => rej(req.error);
-    }));
-  return {
-    get: k => run<T | undefined>('readonly', s => s.get(k)),
-    put: (k, v) => run('readwrite', s => s.put(v, k)).then(() => undefined),
-    delete: k => run('readwrite', s => s.delete(k)).then(() => undefined),
-    keys: () => run<IDBValidKey[]>('readonly', s => s.getAllKeys()).then(ks => ks.map(String)),
-  };
 }
