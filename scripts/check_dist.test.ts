@@ -28,10 +28,9 @@ function createFakeDist(): string {
   put('tesseract/lang/eng.traineddata.gz', 'eng');
   put('tesseract/lang/tha.traineddata.gz', 'tha');
 
-  put('assets/ch_PP-OCRv4_det_infer-abc12345.onnx', 'det');
-  put('assets/ch_PP-OCRv4_rec_infer-abc12345.onnx', 'rec');
-  put('assets/ppocr_keys_v1-abc12345.txt', 'keys');
-  put('assets/ort-wasm-simd-threaded.wasm', 'wasm');
+  put('assets/pdf.worker.min-abc12345.mjs', 'pdfworker');
+  put('assets/litePipeline-abc12345.js', 'pipeline');
+  put('assets/libredwg-web-abc12345.wasm', 'wasm');
 
   return dir;
 }
@@ -59,12 +58,12 @@ test('an empty worker.min.js is reported', () => {
   assert.ok(res.problems.some(p => p.includes('worker.min.js')));
 });
 
-test('a missing assets onnx is reported', () => {
+test('a missing assets litePipeline chunk is reported', () => {
   const dir = createFakeDist();
-  fs.unlinkSync(path.join(dir, 'assets/ch_PP-OCRv4_det_infer-abc12345.onnx'));
+  fs.unlinkSync(path.join(dir, 'assets/litePipeline-abc12345.js'));
   const res = checkDist(dir, stubVerify);
   assert.equal(res.ok, false);
-  assert.ok(res.problems.some(p => p.includes('ch_PP-OCRv4_det_infer')));
+  assert.ok(res.problems.some(p => p.includes('litePipeline')));
 });
 
 test('a failing stub identity is reported', () => {

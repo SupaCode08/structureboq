@@ -13,9 +13,8 @@ const REQUIRED_FILES = [
 ];
 
 const REQUIRED_ASSET_PATTERNS = [
-  /^ch_PP-OCRv4_det_infer-.*\.onnx$/,
-  /^ch_PP-OCRv4_rec_infer-.*\.onnx$/,
-  /^ppocr_keys_v1-.*\.txt$/,
+  /^pdf\.worker\.min-.*\.mjs$/,
+  /^litePipeline-.*\.js$/,
   /\.wasm$/,
 ];
 

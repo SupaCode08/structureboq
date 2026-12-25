@@ -132,16 +132,19 @@ export function classifyPageTextFast(pt: PageText, isBoqPage: boolean): FastPage
   return classifySheetCodeText(pt.page, full);
 }
 
-// Local eng+tha sparse-text worker from public/tesseract/ (never hits CDN)
-// Reads both English sheet codes (S-01, A-01) and Thai title-block headers (โครงสร้าง, ฐานราก, รูปด้าน)
-// Freed via terminateCodeWorker() once PageSelector closes so 4GB RAM machines stay light.
+// Pass 1: eng-only whitelist worker (laser-sharp on S-01, A-02, EE-01 codes without Thai glyph confusion)
+// Pass 2: eng+tha fallback worker (only spawned when Pass 1 finds no English code, catches pure-Thai titles)
+// Both freed via terminateCodeWorker() once PageSelector closes so 4GB RAM machines stay light.
 let codeWorkerPromise: Promise<any> | null = null;
+let thaiCodeWorkerPromise: Promise<any> | null = null;
+
 async function getCodeWorker() {
   if (!codeWorkerPromise) {
     codeWorkerPromise = (async () => {
       const { createWorker } = await import('tesseract.js');
-      const w = await createWorker('eng+tha', 1, localTessOpts());
+      const w = await createWorker('eng', 1, localTessOpts());
       await w.setParameters({
+        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-/',
         tessedit_pageseg_mode: '11' as any,
       });
       return w;
@@ -153,14 +156,36 @@ async function getCodeWorker() {
   return codeWorkerPromise;
 }
 
+async function getThaiCodeWorker() {
+  if (!thaiCodeWorkerPromise) {
+    thaiCodeWorkerPromise = (async () => {
+      const { createWorker } = await import('tesseract.js');
+      const w = await createWorker('eng+tha', 1, localTessOpts());
+      await w.setParameters({
+        tessedit_pageseg_mode: '11' as any,
+      });
+      return w;
+    })().catch(err => {
+      thaiCodeWorkerPromise = null;
+      throw err;
+    });
+  }
+  return thaiCodeWorkerPromise;
+}
+
 export async function terminateCodeWorker() {
-  if (!codeWorkerPromise) return;
-  const p = codeWorkerPromise;
+  const jobs = [codeWorkerPromise, thaiCodeWorkerPromise];
   codeWorkerPromise = null;
-  try {
-    const w = await p;
-    await w?.terminate?.();
-  } catch { /* ignore */ }
+  thaiCodeWorkerPromise = null;
+  await Promise.all(
+    jobs.map(async p => {
+      if (!p) return;
+      try {
+        const w = await p;
+        await w?.terminate?.();
+      } catch { /* ignore */ }
+    }),
+  );
 }
 
 let reusableCornerCanvas: HTMLCanvasElement | null = null;
@@ -191,8 +216,9 @@ async function ocrTitleCrop(pg: any, vp: any, cx: number, cy: number, cw: number
 }
 
 /**
- * Scan right-edge title block (x: 0.74..1.00, y: 0.45..1.00) at 180 DPI;
- * if no sheet code/title found, fall back to bottom-center title strip (x: 0.22..0.76, y: 0.80..1.00).
+ * 2-Pass Title-Block Classifier:
+ * - Pass 1: tight bottom-right corner (x: 0.76..1.00, y: 0.72..1.00) with eng whitelist -> laser-sharp S-01/A-01 codes
+ * - Pass 2 (only if Pass 1 finds neither code nor skip): wider right title-block (x: 0.72..1.00, y: 0.58..1.00) with eng+tha -> Thai sheet names
  */
 async function classifyScannedCornerFast(doc: PdfDoc, page: number): Promise<FastPageClass> {
   if (typeof document === 'undefined') return { page, skip: false, reason: 'หน้าสแกน' };
@@ -200,24 +226,25 @@ async function classifyScannedCornerFast(doc: PdfDoc, page: number): Promise<Fas
   try {
     const scale = 180 / 72;
     const vp = pg.getViewport({ scale });
-    const worker = await getCodeWorker();
 
-    // Pass 1: Right-edge title block (sheet codes + vertical Thai drawing titles)
-    const rx = Math.floor(vp.width * 0.74);
-    const ry = Math.floor(vp.height * 0.45);
-    const rw = Math.max(80, Math.min(720, Math.ceil(vp.width - rx)));
-    const rh = Math.max(80, Math.min(920, Math.ceil(vp.height - ry)));
-    const r1 = await ocrTitleCrop(pg, vp, rx, ry, rw, rh, worker);
+    // Pass 1: Tight bottom-right sheet-code box (eng whitelist)
+    const x1 = Math.floor(vp.width * 0.76);
+    const y1 = Math.floor(vp.height * 0.72);
+    const w1 = Math.max(60, Math.min(680, Math.ceil(vp.width - x1)));
+    const h1 = Math.max(40, Math.min(520, Math.ceil(vp.height - y1)));
+    const engWorker = await getCodeWorker();
+    const r1 = await ocrTitleCrop(pg, vp, x1, y1, w1, h1, engWorker);
     if (r1.photo) return { page, skip: true, reason: 'ภาพประกอบ/หน้าปก' };
     const cls1 = classifySheetCodeText(page, r1.text);
     if (cls1.sheetId || cls1.skip) return cls1;
 
-    // Pass 2: Bottom-center title strip (for drawings with centered Thai titles below the plan)
-    const bx = Math.floor(vp.width * 0.22);
-    const by = Math.floor(vp.height * 0.80);
-    const bw = Math.max(80, Math.min(820, Math.ceil(vp.width * 0.54)));
-    const bh = Math.max(60, Math.min(340, Math.ceil(vp.height - by)));
-    const r2 = await ocrTitleCrop(pg, vp, bx, by, bw, bh, worker);
+    // Pass 2: Wider right title-block (eng+tha) for Thai-only sheet headers
+    const x2 = Math.floor(vp.width * 0.72);
+    const y2 = Math.floor(vp.height * 0.58);
+    const w2 = Math.max(80, Math.min(760, Math.ceil(vp.width - x2)));
+    const h2 = Math.max(60, Math.min(720, Math.ceil(vp.height - y2)));
+    const thaWorker = await getThaiCodeWorker();
+    const r2 = await ocrTitleCrop(pg, vp, x2, y2, w2, h2, thaWorker);
     if (r2.photo) return { page, skip: true, reason: 'ภาพประกอบ/หน้าปก' };
     return classifySheetCodeText(page, `${r1.text}\n${r2.text}`.trim());
   } finally {
@@ -229,7 +256,7 @@ async function classifyScannedCornerFast(doc: PdfDoc, page: number): Promise<Fas
  * 2-Tier Fast Page Classifier with persistent memo cache:
  * - Tier 0 (<5ms total): localStorage memo by fileHash (never caches CORNER_OCR_FAILED)
  * - Tier 1 (<30ms total): native PDF vector text layer
- * - Tier 2 (scanned pages only): right title-block + bottom-center fallback + local eng+tha sparse-text OCR
+ * - Tier 2 (scanned pages only): eng whitelist corner + eng+tha Thai title fallback
  */
 export async function classifyPagesFast(
   doc: PdfDoc,
@@ -238,7 +265,7 @@ export async function classifyPagesFast(
   signal?: AbortSignal,
   fileHash?: string,
 ): Promise<Record<number, FastPageClass>> {
-  const memoKey = fileHash ? `structboq_sort_v3::${fileHash}` : '';
+  const memoKey = fileHash ? `structboq_sort_v4::${fileHash}` : '';
   let memo: Record<number, FastPageClass> = {};
   if (memoKey) {
     try {
@@ -717,10 +744,11 @@ async function ocrScannedPageLight(doc: PdfDoc, page: number, workers: ScanWorke
 
   const img = ctx.getImageData(0, 0, cw, ch);
   // 0.3ms photo/3D-render skip — never waste OCR time on cover photos or perspectives
+  // IMPORTANT: PageOcr.width/height MUST be PDF points (vp1, 72 DPI) because sheetReader.unitsPerMetre divides by pagePt!
   if (photoVerdict({ data: img.data, width: cw, height: ch, kind: 3 }, 1)) {
     canvas.width = 1;
     canvas.height = 1;
-    return { page, width: cw, height: ch, words: [] };
+    return { page, width: vp1.width, height: vp1.height, words: [] };
   }
 
   // Contrast stretch + find tight ink bounding box so we don't OCR empty white borders
@@ -747,13 +775,12 @@ async function ocrScannedPageLight(doc: PdfDoc, page: number, workers: ScanWorke
   if (maxX <= minX || maxY <= minY) {
     canvas.width = 1;
     canvas.height = 1;
-    return { page, width: cw, height: ch, words: [] };
+    return { page, width: vp1.width, height: vp1.height, words: [] };
   }
 
-  // Extract raster structural lines (~3ms) before releasing full-page canvas
-  const { hsegs, vsegs } = extractLineSegmentsFromBinarized(d, cw, ch);
-
   // Tight ink box (+8px pad) split into 2x2 tiles (4% overlap) when large so 2mm labels are crisp
+  // Note: hsegs/vsegs are intentionally omitted on scanned sheets (types.ts: vector sheets only),
+  // because sheetReader.trimUndrawn() trims dimension-chain grids if thin dash-dot lines are missing from raster segs.
   const pad = 8;
   const rx = Math.max(0, minX - pad);
   const ry = Math.max(0, minY - pad);
@@ -816,7 +843,7 @@ async function ocrScannedPageLight(doc: PdfDoc, page: number, workers: ScanWorke
     for (const t of tiles) { t.canvas.width = 1; t.canvas.height = 1; }
   }
 
-  return { page, width: cw, height: ch, words: dedupeTiledWords(collected), hsegs, vsegs };
+  return { page, width: vp1.width, height: vp1.height, words: dedupeTiledWords(collected) };
 }
 
 /**
@@ -884,7 +911,7 @@ export async function extractLitePages(
         continue;
       }
       if (opts?.skipScanOcr) continue;
-      const cacheKey = opts?.fileHash ? `${opts.fileHash}#v3p${t.page}` : undefined;
+      const cacheKey = opts?.fileHash ? `${opts.fileHash}#v5p${t.page}` : undefined;
       if (cacheKey && ocrCacheStore) {
         try {
           const hit = await ocrCacheStore.get(cacheKey);

@@ -858,7 +858,7 @@ export default function App() {
       )}
 
       {notification && (
-        <div className={isReviewViewport ? 'fixed top-16 right-4 z-50 max-w-md shadow-lg' : 'max-w-[1400px] mx-auto px-4 sm:px-6 pt-3 w-full'}>
+        <div className={isReviewViewport ? 'fixed bottom-4 left-4 z-50 max-w-md shadow-lg' : 'max-w-[1400px] mx-auto px-4 sm:px-6 pt-3 w-full'}>
           <div className={`px-3 py-2 rounded-lg border text-sm flex items-center gap-2 ${
             notification.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
               : notification.type === 'error' ? 'bg-rose-50 border-rose-200 text-rose-900'
@@ -953,6 +953,12 @@ export default function App() {
               theme={theme}
             />
           </>
+        ) : (drawingDoc.current || cadPreviewUrl) ? (
+          <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-3">
+            <div className="text-base font-semibold text-slate-900">เปิดไฟล์ {currentProject.audit?.fileName || currentProject.projectName} แล้ว แต่ยังไม่มีชิ้นส่วนในรายการคำนวณ</div>
+            <div className="text-sm text-slate-500">ไปที่ขั้นที่ 2 เพื่อเพิ่มชิ้นส่วนจากแบบขยาย ครอบอ่านเฉพาะจุด หรือจิ้มวางบนผังกริด</div>
+            <button onClick={() => setActiveTab('review')} className="h-9 px-4 rounded-md bg-blue-600 text-white text-sm font-medium hover:bg-blue-700">ไปขั้นที่ 2 (ตรวจทาน)</button>
+          </div>
         ) : empty)}
 
         {activeTab === 'review' && ((hasProject || !!drawingDoc.current || !!cadPreviewUrl) ? (

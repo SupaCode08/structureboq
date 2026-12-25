@@ -70,7 +70,10 @@ export const SourceViewer: React.FC<SourceViewerProps> = ({
   const pageUrl = pageUrlProp || ctx.pageUrl;
   const [active, setActive] = useState(0);
   const [manualPage, setManualPage] = useState<number | null>(null);
-  useEffect(() => { setActive(0); setManualPage(null); }, [evidence]);
+  useEffect(() => {
+    setActive(0);
+    if (evidence.length > 0) setManualPage(null);
+  }, [evidence]);
   const ev = evidence[Math.min(active, Math.max(0, evidence.length - 1))];
   const currentPage = manualPage ?? ev?.page ?? (totalPages > 0 ? 1 : 0);
 
