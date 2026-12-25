@@ -284,6 +284,24 @@ test('entering bays one by one keeps earlier bays exact, even when the hand-plac
   assert.deepEqual(updates.map(u => [u.index, u.patch.length]), [[0, 3.5]]);
 });
 
+test('calibrateGridPairDistance snaps ±1.5cm scan jitter (2.99/1.01 -> 3.00/1.00) while preserving exact typed spans', () => {
+  // Mirrors real scan: A-B=1.00, B-C=3.00, C-D=1.00 (total 5.00), with 1px jitter producing 2.99 & 1.01 raw
+  const g0 = mergeDetectedGridAxis(undefined, 'y', [0.2000, 0.3000, 0.5991, 0.7000]);
+  const cal1 = calibrateGridPairDistance(g0, 'y', 0, 1, 1.0, true);
+  const bays1 = cal1.y.slice(1).map((l, i) => Number((l.offsetM - cal1.y[i].offsetM).toFixed(3)));
+  assert.deepEqual(bays1, [1.0, 3.0, 1.0]);
+  assert.equal(cal1.y[3].offsetM, 5.0);
+
+  // Calibrating overall span A-D = 5.00 also gives exact [1.0, 3.0, 1.0]
+  const calTotal = calibrateGridPairDistance(g0, 'y', 0, 3, 5.0, true);
+  const baysT = calTotal.y.slice(1).map((l, i) => Number((l.offsetM - calTotal.y[i].offsetM).toFixed(3)));
+  assert.deepEqual(baysT, [1.0, 3.0, 1.0]);
+
+  // Exact non-modular typed distance (e.g. 2.83m) is NEVER altered
+  const calExact = calibrateGridPairDistance(g0, 'y', 0, 1, 2.83, true);
+  assert.equal(calExact.y[1].offsetM, 2.83);
+});
+
 test('evaluateProjectQa flags a piece far larger than its type median, and pending reviews', () => {
   const col = (tag: string, vol: number, count = 1, extra: any = {}) =>
     ({ tag, memberType: 'COLUMN', status: 'AUTO_RELEASE', count, widthM: 0.2, depthM: 0.2, lengthNetM: 3, volumeNetM3: vol, totalCostThb: 1, ...extra });

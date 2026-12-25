@@ -205,7 +205,7 @@ export interface PageGrid {
 
 export type PageGridMap = Record<number, PageGrid>;
 
-const clamp01 = (v: number) => Math.max(0.02, Math.min(0.98, Number(v.toFixed(4))));
+const clamp01 = (v: number) => Math.max(0.02, Math.min(0.98, Number(v.toFixed(5))));
 
 /** Create a starter gridline layout so users can align immediately on any PDF page (even without OCR). */
 // spacing stays 0 (shown as "?") until the user enters a distance: no guessed bay size
@@ -407,9 +407,27 @@ export function calibrateGridPairDistance(
     const pxSpan = Math.abs(lines[hi].pos - lines[lo].pos);
     if (pxSpan < 1e-4) return grid;
     const mPerUnit = distanceM / pxSpan;
-    const basePos = lines[0].pos;
-    for (let i = 0; i < lines.length; i++) {
-      lines[i].offsetM = Number(((lines[i].pos - basePos) * mPerUnit).toFixed(3));
+    // Architectural gridlines follow 5 cm (0.05 m) modules; snapping pixel-scaled bays within ±1.5 cm
+    // removes scan jitter (e.g. 2.99 / 1.01 -> 3.00 / 1.00) while keeping exact user-typed distances intact.
+    const snapBay = (v: number) => {
+      const mod = Math.round(v * 20) / 20;
+      return Math.abs(v - mod) <= 0.015 ? mod : Number(v.toFixed(3));
+    };
+    const spans = lines.slice(0, -1).map((l, i) => {
+      if (hi - lo === 1 && i === lo) return Number(distanceM.toFixed(3));
+      return snapBay((lines[i + 1].pos - l.pos) * mPerUnit);
+    });
+    // Guarantee the user-entered pair [lo..hi] always sums to exact distanceM
+    const pairSum = spans.slice(lo, hi).reduce((s, v) => s + v, 0);
+    const residual = Number((distanceM - pairSum).toFixed(3));
+    if (Math.abs(residual) > 1e-4 && hi > lo) {
+      let widest = lo;
+      for (let i = lo + 1; i < hi; i++) if (spans[i] > spans[widest]) widest = i;
+      spans[widest] = Number((spans[widest] + residual).toFixed(3));
+    }
+    lines[0].offsetM = 0;
+    for (let i = 0; i < spans.length; i++) {
+      lines[i + 1].offsetM = Number((lines[i].offsetM + spans[i]).toFixed(3));
     }
   }
   return axis === 'x' ? { ...grid, x: all } : { ...grid, y: all };

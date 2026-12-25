@@ -542,15 +542,21 @@ function optimalPoolSize(pageCount: number): number {
   return Math.min(maxW, pageCount);
 }
 
-let scanPool: any[] = [];
-async function acquireScanPool(n: number): Promise<any[]> {
+interface ScanWorker {
+  recognize: (image: HTMLCanvasElement, options?: Record<string, unknown>, output?: Record<string, unknown>) => Promise<{ data: any }>;
+  setParameters: (params: Record<string, any>) => Promise<any>;
+  terminate: () => Promise<any>;
+}
+
+let scanPool: ScanWorker[] = [];
+async function acquireScanPool(n: number): Promise<ScanWorker[]> {
   if (scanPool.length >= n) return scanPool.slice(0, n);
   const { createWorker } = await import('tesseract.js');
   const opts = localTessOpts();
   const needed = n - scanPool.length;
   const created = await Promise.all(
     Array.from({ length: needed }, async () => {
-      const w = await createWorker('eng', 1, opts);
+      const w = (await createWorker('eng', 1, opts)) as unknown as ScanWorker;
       await w.setParameters({ tessedit_pageseg_mode: '11' as any });
       return w;
     }),
@@ -569,7 +575,7 @@ export async function terminateScanPool() {
  * Render one scanned PDF page (capped 1450px = 2x fewer pixels than 2000px),
  * skip photos/3D renders in 0.3ms, auto-trim empty white margins, and OCR with the assigned worker.
  */
-async function ocrScannedPageLight(doc: PdfDoc, page: number, worker: any, signal?: AbortSignal): Promise<PageOcr> {
+async function ocrScannedPageLight(doc: PdfDoc, page: number, worker: ScanWorker, signal?: AbortSignal): Promise<PageOcr> {
   if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
   const pg = await doc.getPage(page);
   const vp1 = pg.getViewport({ scale: 1 });
@@ -744,18 +750,24 @@ export async function extractLitePages(
       const workers = await acquireScanPool(poolSize);
       let nextIdx = 0;
       let done = 0;
-      const runWorker = async (worker: any) => {
+      const runWorker = async (worker: ScanWorker) => {
         while (nextIdx < scanQueue.length) {
           if (opts?.abortSignal?.aborted) throw new DOMException('aborted', 'AbortError');
           const job = scanQueue[nextIdx++];
           await new Promise(r => setTimeout(r, 0));
-          const ocr = await ocrScannedPageLight(doc, job.page, opts?.abortSignal ? opts.abortSignal : undefined);
-          ocrPagesRead++;
-          done++;
-          ocrInputs.push(ocr);
-          if (job.cacheKey && ocrCacheStore && ocr.words.length) {
-            ocrCacheStore.put(job.cacheKey, ocr).catch(() => {});
+          try {
+            const ocr = await ocrScannedPageLight(doc, job.page, worker, opts?.abortSignal);
+            ocrPagesRead++;
+            ocrInputs.push(ocr);
+            if (job.cacheKey && ocrCacheStore && ocr.words.length) {
+              ocrCacheStore.put(job.cacheKey, ocr).catch(() => {});
+            }
+          } catch (err) {
+            if ((err as Error)?.name === 'AbortError' || opts?.abortSignal?.aborted) throw err;
+            // Isolate single-page OCR failures so remaining pages still complete cleanly
+            ocrInputs.push({ page: job.page, width: 1000, height: 700, words: [] });
           }
+          done++;
           onProgress?.(`อ่านแล้ว ${done}/${scanQueue.length} หน้า (${poolSize}x ขนาน)…`, 0.2 + 0.7 * (done / scanQueue.length));
         }
       };
