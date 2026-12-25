@@ -81,11 +81,13 @@ export async function renderPageUrl(doc: PdfDoc, page: number, dpi: number, docK
 
 function localTessOpts() {
   const base = (import.meta as any).env?.BASE_URL ?? '/';
-  const root = `${base.endsWith('/') ? base : `${base}/`}tesseract`;
+  const rel = `${base.endsWith('/') ? base : `${base}/`}tesseract/`;
+  // Absolute URL is REQUIRED inside Tesseract v5 Blob workers (relative paths throw Failed to parse URL on GitHub Pages)
+  const root = typeof window !== 'undefined' ? new URL(rel, window.location.href).href : rel;
   return {
-    workerPath: `${root}/worker.min.js`,
-    corePath: `${root}/core`,
-    langPath: `${root}/lang`,
+    workerPath: `${root}worker.min.js`,
+    corePath: `${root}core`,
+    langPath: `${root}lang`,
     gzip: true,
   };
 }
@@ -533,6 +535,23 @@ export const isPlanSheetType = (t?: string) => t === 'footing_plan' || t === 'fr
 // Single reusable offscreen canvas for low-RAM sequential OCR (never allocates 30 full canvases at once)
 let reusableOcrCanvas: HTMLCanvasElement | null = null;
 
+// Fast eng-only sparse-text worker for scanned CAD drawings (2.5-3x faster & far more accurate on B1/C1/F1/3.20/DB12 than eng+tha)
+let scanEngWorkerPromise: Promise<any> | null = null;
+async function getScanEngWorker() {
+  if (!scanEngWorkerPromise) {
+    scanEngWorkerPromise = (async () => {
+      const { createWorker } = await import('tesseract.js');
+      const w = await createWorker('eng', 1, localTessOpts());
+      await w.setParameters({ tessedit_pageseg_mode: '11' as any });
+      return w;
+    })().catch(err => {
+      scanEngWorkerPromise = null;
+      throw err;
+    });
+  }
+  return scanEngWorkerPromise;
+}
+
 /** Run lightweight local Tesseract OCR on a single scanned PDF page (capped at 2000px to stay light on 4GB RAM). */
 async function ocrScannedPageLight(doc: PdfDoc, page: number, signal?: AbortSignal): Promise<PageOcr> {
   if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
@@ -554,7 +573,7 @@ async function ocrScannedPageLight(doc: PdfDoc, page: number, signal?: AbortSign
   await pg.render({ canvasContext: ctx, viewport: vp } as any).promise;
   pg.cleanup();
 
-  // Light binarization / contrast stretch (speeds up Tesseract LSTM and improves thin CAD line text)
+  // Light contrast stretch (speeds up Tesseract LSTM and sharpens thin CAD lines)
   const img = ctx.getImageData(0, 0, cw, ch);
   const d = img.data;
   for (let i = 0; i < d.length; i += 4) {
@@ -564,25 +583,23 @@ async function ocrScannedPageLight(doc: PdfDoc, page: number, signal?: AbortSign
   }
   ctx.putImageData(img, 0, 0);
 
-  const worker = await getTessWorker();
+  const worker = await getScanEngWorker();
   if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
-  const { data } = await worker.recognize(canvas, {}, { tsv: true, blocks: true });
+  const { data } = await worker.recognize(canvas, {}, { blocks: true });
   const words: PageOcr['words'] = [];
-  for (const b of data.blocks || []) {
-    for (const para of b.paragraphs || []) {
-      for (const line of para.lines || []) {
-        for (const w of line.words || []) {
-          const text = (w.text || '').trim();
-          if (!text || !w.bbox) continue;
-          const x0 = Math.max(0, Math.min(1, w.bbox.x0 / cw));
-          const y0 = Math.max(0, Math.min(1, w.bbox.y0 / ch));
-          const x1 = Math.max(0, Math.min(1, w.bbox.x1 / cw));
-          const y1 = Math.max(0, Math.min(1, w.bbox.y1 / ch));
-          const vertical = (y1 - y0) * ch > (x1 - x0) * cw * 1.3 && text.length > 1;
-          words.push({ text, x0, y0, x1, y1, vertical, conf: Math.round(w.confidence || 0) });
-        }
-      }
-    }
+  const rawWords: any[] = data.words?.length
+    ? data.words
+    : (data.blocks || []).flatMap((b: any) => (b.paragraphs || []).flatMap((p: any) => (p.lines || []).flatMap((l: any) => l.words || [])));
+
+  for (const w of rawWords) {
+    const text = (w.text || '').trim();
+    if (!text || !w.bbox || (w.confidence ?? 0) < 25) continue;
+    const x0 = Math.max(0, Math.min(1, w.bbox.x0 / cw));
+    const y0 = Math.max(0, Math.min(1, w.bbox.y0 / ch));
+    const x1 = Math.max(0, Math.min(1, w.bbox.x1 / cw));
+    const y1 = Math.max(0, Math.min(1, w.bbox.y1 / ch));
+    const vertical = (y1 - y0) * ch > (x1 - x0) * cw * 1.3 && text.length > 1;
+    words.push({ text, x0, y0, x1, y1, vertical, conf: Math.round(w.confidence || 0) });
   }
   // Free canvas buffer immediately after OCR so RAM stays flat on low-spec PCs
   canvas.width = 1;

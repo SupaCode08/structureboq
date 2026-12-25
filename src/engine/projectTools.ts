@@ -309,7 +309,11 @@ export function snapToDrawnLine(dark: Uint8Array, w: number, h: number, axis: 'x
       const len = Math.min(Math.round(5 * r), dir > 0 ? m - 1 - from : from);
       if (len < r) continue; // too little of the sheet around the bubble to tell
       let ink = 0;
-      for (let k = 0; k <= len; k++) ink += at(i, from + dir * k);
+      for (let k = 0; k <= len; k++) {
+        const j = from + dir * k;
+        // 3px tolerance handles 1px scan skew on thin dash-dot gridlines
+        if (at(i, j) || at(i - 1, j) || at(i + 1, j)) ink++;
+      }
       best = Math.max(best, ink / (len + 1));
     }
     return best;
@@ -317,9 +321,9 @@ export function snapToDrawnLine(dark: Uint8Array, w: number, h: number, axis: 'x
   // each band of inked pixel lines is one drawn line; keep the one nearest the bubble middle
   let best: number | null = null;
   for (let i = Math.floor(c - r), hi = Math.ceil(c + r); i <= hi; i++) {
-    if (inkShare(i) < 0.5) continue;
+    if (inkShare(i) < 0.38) continue;
     let j = i;
-    while (j + 1 <= hi && inkShare(j + 1) >= 0.5) j++;
+    while (j + 1 <= hi && inkShare(j + 1) >= 0.38) j++;
     const mid = (i + j) / 2 + 0.5;
     if (best === null || Math.abs(mid - c) < Math.abs(best - c)) best = mid;
     i = j;

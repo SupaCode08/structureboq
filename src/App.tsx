@@ -817,9 +817,11 @@ export default function App() {
     [drawingPageUrl, cadPreviewUrl, docVersion],
   );
 
+  const isReviewViewport = activeTab === 'review' && (hasProject || !!drawingDoc.current || !!cadPreviewUrl);
+
   return (
     <DocSourceContext.Provider value={{ pageUrl: activePageUrl }}>
-    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-800">
+    <div className={isReviewViewport ? 'h-screen overflow-hidden flex flex-col bg-slate-50 text-slate-800' : 'min-h-screen flex flex-col bg-slate-50 text-slate-800'}>
       <Header
         activeTab={activeTab}
         setActiveTab={setActiveTab}
@@ -838,7 +840,7 @@ export default function App() {
       />
 
       {notification && (
-        <div className="max-w-[1400px] mx-auto px-4 sm:px-6 pt-3 w-full">
+        <div className={isReviewViewport ? 'fixed top-16 right-4 z-50 max-w-md shadow-lg' : 'max-w-[1400px] mx-auto px-4 sm:px-6 pt-3 w-full'}>
           <div className={`px-3 py-2 rounded-lg border text-sm flex items-center gap-2 ${
             notification.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
               : notification.type === 'error' ? 'bg-rose-50 border-rose-200 text-rose-900'
@@ -853,8 +855,8 @@ export default function App() {
         </div>
       )}
 
-      <main className={activeTab === 'review' && (hasProject || !!drawingDoc.current || !!cadPreviewUrl)
-        ? 'flex-1 min-h-0 w-full flex flex-col'
+      <main className={isReviewViewport
+        ? 'flex-1 min-h-0 w-full flex flex-col overflow-hidden'
         : 'flex-1 max-w-[1600px] mx-auto px-4 sm:px-6 py-5 w-full space-y-5'}>
         {activeTab === 'import' && (
           <>

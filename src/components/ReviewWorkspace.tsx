@@ -335,7 +335,7 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
   };
 
   return (
-    <div className="h-[calc(100vh-57px)] flex flex-col overflow-hidden bg-slate-50">
+    <div className="flex-1 min-h-0 h-full flex flex-col overflow-hidden bg-slate-50">
       {/* Pinned Compact Control Strip */}
       <div className="shrink-0 border-b border-slate-200 bg-white px-4 py-2 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">

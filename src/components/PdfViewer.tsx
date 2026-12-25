@@ -239,9 +239,26 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
     setCalDist('');
   };
   const rename = (axis: 'x' | 'y', idx: number) => {
-    if (!grid || !isEdit || !onGridChange) return;
-    const name = window.prompt(axis === 'x' ? 'ชื่อเส้นกริดแนวตั้ง:' : 'ชื่อเส้นกริดแนวนอน:', grid[axis][idx].label);
+    if (!grid || !onGridChange) return;
+    const name = window.prompt(
+      axis === 'x' ? 'ชื่อเส้นกริดแนวตั้ง (รองรับภาษาไทย เช่น 1, 2, ก, ข):' : 'ชื่อเส้นกริดแนวนอน (รองรับภาษาไทย เช่น ก, ข, ค, ง, A, B):',
+      grid[axis][idx].label,
+    );
     if (name && name.trim()) onGridChange({ ...grid, [axis]: grid[axis].map((it, i) => (i === idx ? { ...it, label: name.trim() } : it)) });
+  };
+  const quickEditBay = (axis: 'x' | 'y', idxA: number, idxB: number) => {
+    if (!grid || !onGridChange) return;
+    const a = grid[axis][idxA], b = grid[axis][idxB];
+    const cur = Math.abs(b.offsetM - a.offsetM);
+    const val = window.prompt(`ระยะจริงระหว่างเส้น ${a.label} ถึง ${b.label} (เมตร):`, cur > 0 ? cur.toFixed(2) : '');
+    if (val === null) return;
+    const d = Number(val);
+    if (!Number.isFinite(d) || d <= 0) return;
+    // If no bay on this axis has a distance yet, rescale the whole axis from this first bay; otherwise update just this bay
+    const anyCalibrated = grid[axis].some(l => l.offsetM > 0);
+    const next = calibrateGridPairDistance(grid, axis, idxA, idxB, d, !anyCalibrated);
+    onGridChange(next);
+    onGridCalibrated?.(next, axis);
   };
   // one rail: a hollow bubble per gridline at its screen position, and each bay's distance between two bubbles
   const railItems = (axis: 'x' | 'y') => {
@@ -256,14 +273,17 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
       const gap = Math.abs(at(b.pos) - at(a.pos));
       if (gap < 44) return null; // no room between the two bubbles
       return (
-        <span
+        <button
           key={`d${axis}${i}`}
-          className="absolute -translate-x-1/2 -translate-y-1/2 text-[11px] font-semibold tabular-nums whitespace-nowrap px-1 rounded"
-          style={{ ...place((at(a.pos) + at(b.pos)) / 2), color: span > 0 ? '#1B2230' : GRID_OFF, background: 'rgba(242,244,248,0.94)', ...(axis === 'y' ? { writingMode: 'vertical-rl', transform: 'translate(-50%, -50%) rotate(180deg)' } : {}) }}
-          title={span > 0 ? `ระยะ ${a.label} ถึง ${b.label}` : `ยังไม่ได้ใส่ระยะ ${a.label} ถึง ${b.label}: กด "ปรับระยะ 2 เส้น" แล้วคลิก 2 เส้นนี้`}
+          type="button"
+          className="absolute -translate-x-1/2 -translate-y-1/2 text-[11px] font-semibold tabular-nums whitespace-nowrap px-1.5 py-0.5 rounded pointer-events-auto hover:ring-1 hover:ring-blue-500 cursor-pointer"
+          style={{ ...place((at(a.pos) + at(b.pos)) / 2), color: span > 0 ? '#1B2230' : GRID_OFF, background: 'rgba(242,244,248,0.96)', ...(axis === 'y' ? { writingMode: 'vertical-rl', transform: 'translate(-50%, -50%) rotate(180deg)' } : {}) }}
+          title={`คลิกเพื่อแก้ระยะ ${a.label} ถึง ${b.label} (เมตร)`}
+          onPointerDown={e => e.stopPropagation()}
+          onClick={e => { e.stopPropagation(); quickEditBay(axis, i, i + 1); }}
         >
           {span > 0 ? span.toFixed(2) : '?'}
-        </span>
+        </button>
       );
     });
     arr.forEach((l, idx) => {
@@ -273,9 +293,9 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
         <button
           key={`b${axis}${idx}`}
           type="button"
-          className={`absolute -translate-x-1/2 -translate-y-1/2 w-7 h-7 rounded-full border-2 bg-white text-[12px] font-bold leading-none flex items-center justify-center pointer-events-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 ${isCal || isEdit ? 'cursor-pointer' : 'cursor-default'}`}
+          className="absolute -translate-x-1/2 -translate-y-1/2 min-w-7 h-7 px-1 rounded-full border-2 bg-white text-[12px] font-bold leading-none flex items-center justify-center pointer-events-auto cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
           style={{ ...place(at(l.pos)), borderColor: ink, color: picked ? '#FFFFFF' : ink, background: picked ? ink : '#FFFFFF' }}
-          title={lineTitle(axis, l)}
+          title={`${lineTitle(axis, l)} · ดับเบิลคลิกเพื่อเปลี่ยนชื่อ (ไทย/อังกฤษได้)`}
           aria-label={`เส้นกริด ${l.label}`}
           onPointerDown={e => e.stopPropagation()}
           onClick={e => pickLine(axis, idx, e)}
