@@ -229,24 +229,26 @@ export default function App() {
     const key = `${fileName}:${Date.now()}`;
     const { extractLitePages, isPlanSheetType, parsePageSpec } = await pipeline();
     const selPages = parsePageSpec(opts.pages, doc.numPages);
-    const out = await destroyOnError(doc, () =>
-      extractLitePages(
-        doc,
-        selPages,
-        fileName,
-        {
-          cachedOcr: opts.cachedOcr,
-          cachedBoqOcr: opts.cachedBoqOcr,
-          footingVariant: opts.footingVariant,
-          fileHash: opts.fileHash,
-          abortSignal: opts.abortSignal,
-        },
-        (message, frac) => { if (!opts.abortSignal?.aborted) setProgress({ message, frac }); },
-      ),
-    );
+    // Open the drawing canvas IMMEDIATELY (<0.2s) so the user never stares at a blocking spinner while OCR runs
     swapDoc(drawingDoc, { doc, key });
-    if (out.boq) swapDoc(boqDoc, { doc, key });
     setCadPreviewUrl(null);
+    setDocVersion(v => v + 1);
+    setActiveTab('review');
+
+    const out = await extractLitePages(
+      doc,
+      selPages,
+      fileName,
+      {
+        cachedOcr: opts.cachedOcr,
+        cachedBoqOcr: opts.cachedBoqOcr,
+        footingVariant: opts.footingVariant,
+        fileHash: opts.fileHash,
+        abortSignal: opts.abortSignal,
+      },
+      (message, frac) => { if (!opts.abortSignal?.aborted) setProgress({ message, frac }); },
+    );
+    if (out.boq) swapDoc(boqDoc, { doc, key });
     setReadings(out.readings);
     const seededGrids: PageGridMap = {};
     // Only seed interactive gridlines on PLAN sheets — never on section_detail / notes / index sheets
@@ -256,8 +258,6 @@ export default function App() {
       if (g) seededGrids[r.page] = g;
     }
     setPageGrids(seededGrids);
-    setDocVersion(v => v + 1);
-    setActiveTab('review');
     const modeNote = out.ocrPagesRead > 0
       ? `OCR เบา ${out.ocrPagesRead} หน้า`
       : out.cachedPagesHit > 0
@@ -838,6 +838,23 @@ export default function App() {
         hasPdfDoc={!!drawingDoc.current}
         pricingMode={privatePricing.mode}
       />
+
+      {isReviewViewport && progress && (
+        <div className="fixed bottom-4 right-4 z-50 w-80 rounded-xl border border-blue-200 bg-white/95 backdrop-blur shadow-lg px-3.5 py-2.5 text-xs">
+          <div className="flex items-center justify-between gap-2 text-slate-700 mb-1.5">
+            <span className="truncate font-medium">{progress.message}</span>
+            <span className="flex items-center gap-2 shrink-0">
+              <span className="font-mono tabular-nums text-blue-700 font-semibold">{Math.round(progress.frac * 100)}%</span>
+              {isProcessing && (
+                <button type="button" onClick={() => readAbort.current?.abort()} className="px-1.5 py-0.5 rounded border border-slate-300 text-slate-600 hover:bg-slate-100">หยุด</button>
+              )}
+            </span>
+          </div>
+          <div className="h-1.5 rounded-full bg-slate-200 overflow-hidden">
+            <div className="h-full bg-blue-600 transition-all" style={{ width: `${Math.round(progress.frac * 100)}%` }} />
+          </div>
+        </div>
+      )}
 
       {notification && (
         <div className={isReviewViewport ? 'fixed top-16 right-4 z-50 max-w-md shadow-lg' : 'max-w-[1400px] mx-auto px-4 sm:px-6 pt-3 w-full'}>

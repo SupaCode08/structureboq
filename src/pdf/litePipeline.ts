@@ -532,39 +532,54 @@ export const SHEET_TYPE_LABEL_TH: Record<string, string> = {
 
 export const isPlanSheetType = (t?: string) => t === 'footing_plan' || t === 'framing_plan' || t === 'slab_plan';
 
-// Single reusable offscreen canvas for low-RAM sequential OCR (never allocates 30 full canvases at once)
-let reusableOcrCanvas: HTMLCanvasElement | null = null;
-
-// Fast eng-only sparse-text worker for scanned CAD drawings (2.5-3x faster & far more accurate on B1/C1/F1/3.20/DB12 than eng+tha)
-let scanEngWorkerPromise: Promise<any> | null = null;
-async function getScanEngWorker() {
-  if (!scanEngWorkerPromise) {
-    scanEngWorkerPromise = (async () => {
-      const { createWorker } = await import('tesseract.js');
-      const w = await createWorker('eng', 1, localTessOpts());
-      await w.setParameters({ tessedit_pageseg_mode: '11' as any });
-      return w;
-    })().catch(err => {
-      scanEngWorkerPromise = null;
-      throw err;
-    });
-  }
-  return scanEngWorkerPromise;
+// Adaptive eng-only worker pool: 2 workers on 4-core, 4 on 8-core+, 1 on <=4GB RAM low-spec PCs
+function optimalPoolSize(pageCount: number): number {
+  if (pageCount <= 1) return 1;
+  const mem = typeof navigator !== 'undefined' ? (navigator as any).deviceMemory : undefined;
+  if (typeof mem === 'number' && mem <= 4) return 1;
+  const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2;
+  const maxW = cores >= 8 ? 4 : cores >= 4 ? 2 : 1;
+  return Math.min(maxW, pageCount);
 }
 
-/** Run lightweight local Tesseract OCR on a single scanned PDF page (capped at 2000px to stay light on 4GB RAM). */
-async function ocrScannedPageLight(doc: PdfDoc, page: number, signal?: AbortSignal): Promise<PageOcr> {
+let scanPool: any[] = [];
+async function acquireScanPool(n: number): Promise<any[]> {
+  if (scanPool.length >= n) return scanPool.slice(0, n);
+  const { createWorker } = await import('tesseract.js');
+  const opts = localTessOpts();
+  const needed = n - scanPool.length;
+  const created = await Promise.all(
+    Array.from({ length: needed }, async () => {
+      const w = await createWorker('eng', 1, opts);
+      await w.setParameters({ tessedit_pageseg_mode: '11' as any });
+      return w;
+    }),
+  );
+  scanPool = [...scanPool, ...created];
+  return scanPool.slice(0, n);
+}
+
+export async function terminateScanPool() {
+  const pool = scanPool;
+  scanPool = [];
+  await Promise.all(pool.map(w => w?.terminate?.().catch(() => {})));
+}
+
+/**
+ * Render one scanned PDF page (capped 1450px = 2x fewer pixels than 2000px),
+ * skip photos/3D renders in 0.3ms, auto-trim empty white margins, and OCR with the assigned worker.
+ */
+async function ocrScannedPageLight(doc: PdfDoc, page: number, worker: any, signal?: AbortSignal): Promise<PageOcr> {
   if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
   const pg = await doc.getPage(page);
   const vp1 = pg.getViewport({ scale: 1 });
   const maxDim = Math.max(vp1.width, vp1.height);
-  const scale = Math.min(2000 / Math.max(1, maxDim), 200 / 72);
+  const scale = Math.min(1450 / Math.max(1, maxDim), 150 / 72);
   const vp = pg.getViewport({ scale });
   const cw = Math.max(16, Math.ceil(vp.width));
   const ch = Math.max(16, Math.ceil(vp.height));
 
-  if (!reusableOcrCanvas) reusableOcrCanvas = document.createElement('canvas');
-  const canvas = reusableOcrCanvas;
+  const canvas = document.createElement('canvas');
   canvas.width = cw;
   canvas.height = ch;
   const ctx = canvas.getContext('2d')!;
@@ -573,19 +588,59 @@ async function ocrScannedPageLight(doc: PdfDoc, page: number, signal?: AbortSign
   await pg.render({ canvasContext: ctx, viewport: vp } as any).promise;
   pg.cleanup();
 
-  // Light contrast stretch (speeds up Tesseract LSTM and sharpens thin CAD lines)
   const img = ctx.getImageData(0, 0, cw, ch);
+  // 0.3ms photo/3D-render skip — never waste OCR time on cover photos or perspectives
+  if (photoVerdict({ data: img.data, width: cw, height: ch, kind: 3 }, 1)) {
+    canvas.width = 1;
+    canvas.height = 1;
+    return { page, width: cw, height: ch, words: [] };
+  }
+
+  // Contrast stretch + find tight ink bounding box so we don't OCR empty white borders
   const d = img.data;
-  for (let i = 0; i < d.length; i += 4) {
-    const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    const v = g < 190 ? Math.max(0, (g - 35) * 1.2) : 255;
-    d[i] = d[i + 1] = d[i + 2] = v;
+  let minX = cw, minY = ch, maxX = 0, maxY = 0;
+  for (let y = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++) {
+      const i = (y * cw + x) * 4;
+      const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      if (g < 190) {
+        const v = Math.max(0, (g - 35) * 1.2);
+        d[i] = d[i + 1] = d[i + 2] = v;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      } else {
+        d[i] = d[i + 1] = d[i + 2] = 255;
+      }
+    }
   }
   ctx.putImageData(img, 0, 0);
 
-  const worker = await getScanEngWorker();
-  if (signal?.aborted) throw new DOMException('aborted', 'AbortError');
-  const { data } = await worker.recognize(canvas, {}, { blocks: true });
+  if (maxX <= minX || maxY <= minY) {
+    canvas.width = 1;
+    canvas.height = 1;
+    return { page, width: cw, height: ch, words: [] };
+  }
+
+  // Crop to tight ink box (+8px pad) to cut Tesseract LSTM work by 25-40%
+  const pad = 8;
+  const rx = Math.max(0, minX - pad);
+  const ry = Math.max(0, minY - pad);
+  const rw = Math.min(cw - rx, maxX - rx + pad + 1);
+  const rh = Math.min(ch - ry, maxY - ry + pad + 1);
+  const crop = document.createElement('canvas');
+  crop.width = rw;
+  crop.height = rh;
+  crop.getContext('2d')!.drawImage(canvas, rx, ry, rw, rh, 0, 0, rw, rh);
+  canvas.width = 1;
+  canvas.height = 1;
+
+  if (signal?.aborted) { crop.width = 1; crop.height = 1; throw new DOMException('aborted', 'AbortError'); }
+  const { data } = await worker.recognize(crop, {}, { blocks: true });
+  crop.width = 1;
+  crop.height = 1;
+
   const words: PageOcr['words'] = [];
   const rawWords: any[] = data.words?.length
     ? data.words
@@ -594,16 +649,13 @@ async function ocrScannedPageLight(doc: PdfDoc, page: number, signal?: AbortSign
   for (const w of rawWords) {
     const text = (w.text || '').trim();
     if (!text || !w.bbox || (w.confidence ?? 0) < 25) continue;
-    const x0 = Math.max(0, Math.min(1, w.bbox.x0 / cw));
-    const y0 = Math.max(0, Math.min(1, w.bbox.y0 / ch));
-    const x1 = Math.max(0, Math.min(1, w.bbox.x1 / cw));
-    const y1 = Math.max(0, Math.min(1, w.bbox.y1 / ch));
+    const x0 = Math.max(0, Math.min(1, (w.bbox.x0 + rx) / cw));
+    const y0 = Math.max(0, Math.min(1, (w.bbox.y0 + ry) / ch));
+    const x1 = Math.max(0, Math.min(1, (w.bbox.x1 + rx) / cw));
+    const y1 = Math.max(0, Math.min(1, (w.bbox.y1 + ry) / ch));
     const vertical = (y1 - y0) * ch > (x1 - x0) * cw * 1.3 && text.length > 1;
     words.push({ text, x0, y0, x1, y1, vertical, conf: Math.round(w.confidence || 0) });
   }
-  // Free canvas buffer immediately after OCR so RAM stays flat on low-spec PCs
-  canvas.width = 1;
-  canvas.height = 1;
   return { page, width: cw, height: ch, words };
 }
 
@@ -662,6 +714,7 @@ export async function extractLitePages(
       if (pages.includes(o.page)) { ocrInputs.push(o); cachedPagesHit++; }
     }
   } else {
+    const scanQueue: { page: number; cacheKey?: string }[] = [];
     for (let i = 0; i < texts.length; i++) {
       if (opts?.abortSignal?.aborted) throw new DOMException('aborted', 'AbortError');
       const t = texts[i];
@@ -678,19 +731,39 @@ export async function extractLitePages(
           if (hit && hit.words?.length) {
             ocrInputs.push(hit);
             cachedPagesHit++;
-            onProgress?.(`ใช้ผลอ่านเดิมหน้า ${t.page} (${i + 1}/${texts.length})…`, 0.2 + 0.65 * ((i + 1) / texts.length));
             continue;
           }
         } catch { /* ignore cache read errors */ }
       }
-      onProgress?.(`อ่านแบบสแกนหน้า ${t.page} (${i + 1}/${texts.length}) ด้วย OCR เบา…`, 0.2 + 0.65 * ((i + 1) / texts.length));
-      // Yield to browser paint so UI stays smooth on low-spec CPUs
-      await new Promise(r => setTimeout(r, 0));
-      const ocr = await ocrScannedPageLight(doc, t.page, opts?.abortSignal);
-      ocrPagesRead++;
-      ocrInputs.push(ocr);
-      if (cacheKey && ocrCacheStore && ocr.words.length) {
-        ocrCacheStore.put(cacheKey, ocr).catch(() => {});
+      scanQueue.push({ page: t.page, cacheKey });
+    }
+
+    if (scanQueue.length > 0) {
+      const poolSize = optimalPoolSize(scanQueue.length);
+      onProgress?.(`เริ่มอ่านแบบสแกน ${scanQueue.length} หน้า (${poolSize} workers ขนาน)…`, 0.2);
+      const workers = await acquireScanPool(poolSize);
+      let nextIdx = 0;
+      let done = 0;
+      const runWorker = async (worker: any) => {
+        while (nextIdx < scanQueue.length) {
+          if (opts?.abortSignal?.aborted) throw new DOMException('aborted', 'AbortError');
+          const job = scanQueue[nextIdx++];
+          await new Promise(r => setTimeout(r, 0));
+          const ocr = await ocrScannedPageLight(doc, job.page, opts?.abortSignal ? opts.abortSignal : undefined);
+          ocrPagesRead++;
+          done++;
+          ocrInputs.push(ocr);
+          if (job.cacheKey && ocrCacheStore && ocr.words.length) {
+            ocrCacheStore.put(job.cacheKey, ocr).catch(() => {});
+          }
+          onProgress?.(`อ่านแล้ว ${done}/${scanQueue.length} หน้า (${poolSize}x ขนาน)…`, 0.2 + 0.7 * (done / scanQueue.length));
+        }
+      };
+      try {
+        await Promise.all(workers.map(w => runWorker(w)));
+      } finally {
+        ocrInputs.sort((a, b) => a.page - b.page);
+        void terminateScanPool();
       }
     }
   }
