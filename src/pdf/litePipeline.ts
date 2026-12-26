@@ -636,6 +636,9 @@ export function mapRotated90CwBox(
   cw: number,
   ch: number,
 ): [number, number, number, number] {
+  if (!Number.isFinite(rotScale) || rotScale <= 0 || !Number.isFinite(cw) || cw <= 0 || !Number.isFinite(ch) || ch <= 0) {
+    return [0, 0, 0, 0];
+  }
   const u0 = bbox.y0 / rotScale;
   const u1 = bbox.y1 / rotScale;
   const v0 = rh - bbox.x1 / rotScale;

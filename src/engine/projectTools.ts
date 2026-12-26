@@ -205,7 +205,7 @@ export interface PageGrid {
 
 export type PageGridMap = Record<number, PageGrid>;
 
-const clamp01 = (v: number) => Math.max(0.02, Math.min(0.98, Number(v.toFixed(5))));
+const clamp01 = (v: number) => (Number.isFinite(v) ? Math.max(0.02, Math.min(0.98, Number(v.toFixed(5)))) : 0.5);
 
 /** Create a starter gridline layout so users can align immediately on any PDF page (even without OCR). */
 // spacing stays 0 (shown as "?") until the user enters a distance: no guessed bay size
@@ -341,7 +341,9 @@ export function mergeDetectedGridAxis(
   positions: number[],
   onDrawnLine?: boolean[],
 ): PageGrid {
-  const order = positions.map((_, i) => i).sort((a, b) => positions[a] - positions[b]);
+  const validIdx = positions.map((_, i) => i).filter(i => Number.isFinite(positions[i]));
+  if (validIdx.length === 0) return prev ? copyGridToPage(prev) : { x: [], y: [] };
+  const order = validIdx.sort((a, b) => positions[a] - positions[b]);
   const sorted = order.map(i => positions[i]);
   const prevAxis = prev?.[axis] || [];
 

@@ -9,6 +9,10 @@ export default defineConfig(() => {
     // GitHub Pages serves the site under /<repo>/; the deploy workflow sets BASE_PATH
     base: process.env.BASE_PATH || '/',
     plugins: [engineIdentityPlugin(), react(), tailwindcss()],
+    optimizeDeps: {
+      // @mlightcad/libredwg-web ships a WASM loader that breaks Vite dev pre-bundling if optimized
+      exclude: ['@mlightcad/libredwg-web'],
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
