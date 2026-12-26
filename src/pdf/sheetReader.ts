@@ -1468,12 +1468,13 @@ export function readSheets(pages: PageOcr[]): ReaderResult {
         if (!xRead || !yRead) labelsAssumed = true;
         const xLab = xRead || pl.xs.map((_, i) => String(i + 1));
         const yLab = yRead || pl.ys.map((_, i) => LETTERS[i]);
-        // where the line is drawn on this page (a grid taken from another sheet has no place here)
-        const posOf = (v: number | undefined) => (v === undefined ? {} : { pos: Number(v.toFixed(4)) });
+        // Emit the actual page position of each gridline (vector drawnAt when present, else dimension-chain xOn/yOn)
+        // so scanned PDFs seed gridlines directly on the plans instead of falling back to bogus full-page spreads.
+        const posOf = (v: number | undefined) => (v === undefined || !Number.isFinite(v) ? {} : { pos: Number(v.toFixed(4)) });
         grids.push({
           title,
-          x: pl.xs.map((v, i) => ({ label: xLab[i], ...posOf(drawnAt.x[i]), offset_m: pl.drawn ? Number(pl.drawn.x.slice(0, i).reduce((m, n) => m + n, 0).toFixed(2)) : Number(((v - pl.xs[0]) / pl.xChain.scale).toFixed(2)) })),
-          y: pl.ys.map((v, i) => ({ label: yLab[i], ...posOf(drawnAt.y[i]), offset_m: pl.drawn ? Number(pl.drawn.y.slice(0, i).reduce((m, n) => m + n, 0).toFixed(2)) : Number(((v - pl.ys[0]) / pl.yChain.scale).toFixed(2)) })),
+          x: pl.xs.map((v, i) => ({ label: xLab[i], ...posOf(xOn[i]), offset_m: pl.drawn ? Number(pl.drawn.x.slice(0, i).reduce((m, n) => m + n, 0).toFixed(2)) : Number(((v - pl.xs[0]) / pl.xChain.scale).toFixed(2)) })),
+          y: pl.ys.map((v, i) => ({ label: yLab[i], ...posOf(yOn[i]), offset_m: pl.drawn ? Number(pl.drawn.y.slice(0, i).reduce((m, n) => m + n, 0).toFixed(2)) : Number(((v - pl.ys[0]) / pl.yChain.scale).toFixed(2)) })),
         });
         const tolX = 0.6 * pl.xChain.scale, tolY = 0.6 * pl.yChain.scale;
         if (isSteel) return;

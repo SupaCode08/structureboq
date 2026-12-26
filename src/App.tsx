@@ -721,8 +721,15 @@ export default function App() {
     }
   };
 
-  const handleUpdatePageGrid = useCallback((page: number, grid: PageGrid) => {
-    setPageGrids(prev => ({ ...prev, [page]: grid }));
+  const handleUpdatePageGrid = useCallback((page: number, grid: PageGrid | null) => {
+    setPageGrids(prev => {
+      if (!grid) {
+        const next = { ...prev };
+        delete next[page];
+        return next;
+      }
+      return { ...prev, [page]: grid };
+    });
   }, []);
 
   /** Ultra-light QuantaBOQ-style open: load PDF pages with pdf.js only (zero OCR), ready for manual gridline + click-to-place. */

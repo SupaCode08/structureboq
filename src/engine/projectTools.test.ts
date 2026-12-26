@@ -327,6 +327,46 @@ test('two side-by-side plans on the SAME page keep separate gridlines and indepe
   assert.deepEqual(cal2.x.slice(3, 6).map(l => l.offsetM), [0, 4, 8]);
 });
 
+test('seedPageGridFromReading rejects unfitted/collapsed grids and merges nearly-aligned stacked plan axes', () => {
+  // Missing pos + no fitted instances -> MUST return null (never dump bogus 0.18..0.82 lines over text!)
+  const unfitted: SheetReading = {
+    page: 1, sheet_type: 'footing_plan', sections: [], instances: [],
+    grid: { x: [{ label: '1', offset_m: 0 }, { label: '2', offset_m: 3 }], y: [{ label: 'A', offset_m: 0 }, { label: 'B', offset_m: 3 }] },
+  };
+  assert.equal(seedPageGridFromReading(unfitted), null);
+
+  // Collapsed Y lines (A and B within 0.003 of each other) -> MUST return null
+  const collapsed: SheetReading = {
+    page: 1, sheet_type: 'footing_plan', sections: [], instances: [],
+    grid: {
+      x: [{ label: '1', offset_m: 0, pos: 0.55 }, { label: '2', offset_m: 3, pos: 0.70 }],
+      y: [{ label: 'A', offset_m: 0, pos: 0.680 }, { label: 'B', offset_m: 3, pos: 0.683 }],
+    },
+  };
+  assert.equal(seedPageGridFromReading(collapsed), null);
+
+  // Two stacked plans sharing X within 0.004 jitter -> X drawn ONCE (3 lines, not 6), Y kept separate (plan 0 & 1)
+  const stacked: SheetReading = {
+    page: 1, sheet_type: 'footing_plan', sections: [], instances: [],
+    plan_grids: [
+      {
+        title: 'แบบตอกเข็ม',
+        x: [{ label: '1', offset_m: 0, pos: 0.550 }, { label: '2', offset_m: 3, pos: 0.650 }, { label: '3', offset_m: 6, pos: 0.750 }],
+        y: [{ label: 'A', offset_m: 0, pos: 0.20 }, { label: 'B', offset_m: 3, pos: 0.40 }],
+      },
+      {
+        title: 'แบบฐานแผ่',
+        x: [{ label: '1', offset_m: 0, pos: 0.553 }, { label: '2', offset_m: 3, pos: 0.652 }, { label: '3', offset_m: 6, pos: 0.754 }],
+        y: [{ label: 'A', offset_m: 0, pos: 0.60 }, { label: 'B', offset_m: 3, pos: 0.80 }],
+      },
+    ],
+  };
+  const seeded = seedPageGridFromReading(stacked)!;
+  assert.equal(seeded.x.length, 3, 'Shared X columns merge cleanly instead of duplicating into 6 lines');
+  assert.equal(seeded.y.length, 4, 'Two vertically stacked plans keep separate Y rows');
+  assert.deepEqual(seeded.y.map(l => l.plan), [0, 0, 1, 1]);
+});
+
 test('evaluateProjectQa flags a piece far larger than its type median, and pending reviews', () => {
   const col = (tag: string, vol: number, count = 1, extra: any = {}) =>
     ({ tag, memberType: 'COLUMN', status: 'AUTO_RELEASE', count, widthM: 0.2, depthM: 0.2, lengthNetM: 3, volumeNetM3: vol, totalCostThb: 1, ...extra });

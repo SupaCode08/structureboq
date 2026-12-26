@@ -510,38 +510,53 @@ const gridFromMaps = (gx: { label: string; offset_m: number }[], gy: { label: st
   y: gy.map(m => ({ label: m.label, pos: clamp01(mapY(m.offset_m)), offsetM: m.offset_m })).sort((a, b) => a.pos - b.pos),
 });
 
-/** One plan's grid: each line where the reader saw it drawn, else placed from the instances (meters -> page pos). */
+/** One plan's grid: ONLY when real page positions exist (drawn/chain `pos` or a clean instance fit).
+ * Never dumps fake 0.18..0.82 spreads or collapsed overlapping lines on screen.
+ */
 function seedPlanGrid(grid?: SheetReading['grid'], instances: PlanInstance[] = []): PageGrid | null {
   const fit = fitReadingGrid({ page: 0, sheet_type: '', sections: [], grid, instances });
   if (!fit) return null;
-  // unfitted axis: spread its lines evenly so the user can drag them into place
-  const fallbackMap = (arr: { offset_m: number }[]) => {
-    const min = Math.min(...arr.map(a => a.offset_m));
-    const max = Math.max(...arr.map(a => a.offset_m));
-    const span = Math.max(1e-3, max - min);
-    return (offsetM: number) => 0.18 + ((offsetM - min) / span) * 0.64;
+  const buildAxis = (marks: GridAxisMark[], map: ((m: number) => number) | null): GridAxisLine[] | null => {
+    const hasAllPos = marks.every(m => typeof m.pos === 'number' && Number.isFinite(m.pos));
+    if (!hasAllPos && !map) return null;
+    const raw = marks.map(m => ({
+      label: m.label,
+      pos: hasAllPos ? m.pos! : map!(m.offset_m),
+      offsetM: m.offset_m,
+    }));
+    // Reject out-of-page or collapsed regressions (e.g. A and B stacked on top of each other)
+    if (raw.some(l => !Number.isFinite(l.pos) || l.pos < 0.01 || l.pos > 0.99)) return null;
+    const lines = raw.map(l => ({ ...l, pos: clamp01(l.pos) })).sort((a, b) => a.pos - b.pos);
+    if (lines.length < 2) return null;
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].pos - lines[i - 1].pos < 0.015) return null;
+    }
+    if (lines[lines.length - 1].pos - lines[0].pos < 0.04) return null;
+    return lines;
   };
-  // the drawn place when the reader saw every line of the axis drawn, else fitted to the instances, else spread out
-  const lines = (marks: GridAxisMark[], map: ((m: number) => number) | null) => {
-    const place = marks.every(m => m.pos !== undefined) ? (m: GridAxisMark) => m.pos! : (m: GridAxisMark) => (map || fallbackMap(marks))(m.offset_m);
-    return marks.map(m => ({ label: m.label, pos: clamp01(place(m)), offsetM: m.offset_m })).sort((a, b) => a.pos - b.pos);
-  };
-  return { x: lines(fit.gx, fit.mapX), y: lines(fit.gy, fit.mapY) };
+  const x = buildAxis(fit.gx, fit.mapX);
+  const y = buildAxis(fit.gy, fit.mapY);
+  if (!x || !y) return null;
+  return { x, y };
 }
 
 /**
  * Build an editable PageGrid from an OCR SheetReading. Several plans on one page: an axis the plans share
- * (same lines in the same place) is drawn once, otherwise each plan's lines are kept, tagged with `plan`.
+ * (same lines within 1.5% page tolerance) is drawn once, otherwise each plan's lines are kept, tagged with `plan`.
  */
 export function seedPageGridFromReading(reading?: SheetReading): PageGrid | null {
   const plans = reading?.plan_grids;
   if (!reading || !plans || plans.length < 2) return seedPlanGrid(reading?.grid, reading?.instances);
-  const each = plans.map(g => seedPlanGrid(g, reading.instances.filter(i => (i.plan_title || '') === g.title)));
-  if (each.some(g => !g)) return seedPlanGrid(reading.grid, reading.instances);
-  const key = (ls: GridAxisLine[]) => ls.map(l => `${l.label}:${l.offsetM}:${l.pos.toFixed(3)}`).join();
-  const axis = (ax: 'x' | 'y') => each.every(g => key(g![ax]) === key(each[0]![ax]))
-    ? each[0]![ax]
-    : each.flatMap((g, k) => g![ax].map(l => ({ ...l, plan: k }))).sort((a, b) => a.pos - b.pos);
+  const valid = plans
+    .map(g => seedPlanGrid(g, reading.instances.filter(i => (i.plan_title || '') === g.title)))
+    .filter((g): g is PageGrid => !!g);
+  if (!valid.length) return seedPlanGrid(reading.grid, reading.instances);
+  if (valid.length === 1) return valid[0];
+  const sameAxis = (a: GridAxisLine[], b: GridAxisLine[]) =>
+    a.length === b.length && a.every((l, i) => l.label === b[i].label && Math.abs(l.pos - b[i].pos) <= 0.015);
+  const axis = (ax: 'x' | 'y') => valid.every(g => sameAxis(g[ax], valid[0][ax]))
+    ? valid[0][ax]
+    : valid.flatMap((g, k) => g[ax].map(l => ({ ...l, plan: k }))).sort((a, b) => a.pos - b.pos);
   return { x: axis('x'), y: axis('y') };
 }
 

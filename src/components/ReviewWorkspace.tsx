@@ -37,7 +37,7 @@ interface ReviewWorkspaceProps {
   readings?: SheetReading[];
   totalPages?: number;
   pageGrids?: PageGridMap;
-  onUpdatePageGrid?: (page: number, grid: PageGrid) => void;
+  onUpdatePageGrid?: (page: number, grid: PageGrid | null) => void;
   reviewLog?: ReviewLogEntry[];
   onUndo?: (id: string) => void;
   onOpenItem?: (item: CalculatedQuantity) => void;
@@ -646,6 +646,14 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                         {label}
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      onClick={() => { onUpdatePageGrid(viewerPage, null); setGridMode('view'); }}
+                      className="px-2 py-1 rounded border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 font-medium"
+                      title="ล้างผังกริดเฉพาะหน้านี้เพื่อลากครอบบับเบิลใหม่"
+                    >
+                      ล้างกริดหน้านี้
+                    </button>
                     {gridMode === 'edit' && (() => {
                       const g = pageGrids[viewerPage];
                       const nextXLabel = () => String(g.x.length + 1);
