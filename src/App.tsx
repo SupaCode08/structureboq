@@ -111,9 +111,6 @@ export default function App() {
   const drawingPdfBytes = useRef<{ name: string; bytes: Uint8Array } | null>(null);
   const saveFileHandle = useRef<any>(null);
   const boqDoc = useRef<{ doc: PdfDoc; key: string } | null>(null);
-  const bgAddedMembersRef = useRef<ExtractedMember[]>([]);
-  const inFlightReadRef = useRef(false);
-  const docSwappedRef = useRef(false);
   const [docVersion, setDocVersion] = useState(0);
   const [progress, setProgress] = useState<{ message: string; frac: number } | null>(null);
   const pipeline = () => import('./pdf/litePipeline');
@@ -228,86 +225,58 @@ export default function App() {
     return { result, restored: members !== members0 };
   };
 
-  /** Runs the full-accuracy lightweight pipeline (0 MB ONNX/Paddle, <60 MB RAM, cached local OCR + sheetReader + sheetMerge) and opens ReviewWorkspace. */
+  /** Runs the full-accuracy lightweight pipeline and enters ReviewWorkspace ONLY AFTER OCR completes cleanly. */
   const processPdf = async (doc: PdfDoc, fileName: string, opts: { pages?: string; cachedOcr?: any[]; cachedBoqOcr?: any[]; boqVariant?: string; datasetName?: string; footingVariant?: string; reviewKey?: string; fileHash?: string; abortSignal?: AbortSignal }) => {
     const key = `${fileName}:${Date.now()}`;
     const { clearRenderCache, extractLitePages, isPlanSheetType, parsePageSpec } = await pipeline();
     const selPages = parsePageSpec(opts.pages, doc.numPages);
-    // Open the drawing canvas IMMEDIATELY (<0.2s) and reset state to this new file so
-    // viewer, project, and drawingRef stay consistent even if the user edits or clicks Stop mid-OCR.
+
+    // Wait for OCR + sheetReader + sheetMerge to finish on the import screen before opening ReviewWorkspace
+    const out = await extractLitePages(
+      doc,
+      selPages,
+      fileName,
+      {
+        cachedOcr: opts.cachedOcr,
+        cachedBoqOcr: opts.cachedBoqOcr,
+        footingVariant: opts.footingVariant,
+        fileHash: opts.fileHash,
+        abortSignal: opts.abortSignal,
+      },
+      (message, frac) => { if (!opts.abortSignal?.aborted) setProgress({ message, frac }); },
+    );
+
     clearRenderCache();
     swapDoc(drawingDoc, { doc, key });
-    docSwappedRef.current = true;
-    bgAddedMembersRef.current = [];
-    inFlightReadRef.current = true;
+    if (out.boq) swapDoc(boqDoc, { doc, key });
     setCadPreviewUrl(null);
     setDocVersion(v => v + 1);
-    setDocId('local');
-    setReadings([]);
-    setPageGrids({});
-    setCompleteness([]);
-    setActiveMembers([]);
-    setReviewLog([]);
-    const shell = compute([], opts.datasetName || fileName.replace(/\.pdf$/i, ''), activeMaterialSpecs, activeFactorFParams);
-    shell.audit = {
-      fileName,
-      fileType: 'PDF (กำลังอ่านแบบ…)',
-      isScanned: false,
-      pageOrLayerCount: doc.numPages,
-      detectedUnit: 'm',
-      entitiesParsed: 0,
-      warnings: [],
-      materialSpecs: activeMaterialSpecs,
-    };
-    setCurrentProject(shell);
-    setActiveTab('review');
-
-    try {
-      const out = await extractLitePages(
-        doc,
-        selPages,
-        fileName,
-        {
-          cachedOcr: opts.cachedOcr,
-          cachedBoqOcr: opts.cachedBoqOcr,
-          footingVariant: opts.footingVariant,
-          fileHash: opts.fileHash,
-          abortSignal: opts.abortSignal,
-        },
-        (message, frac) => { if (!opts.abortSignal?.aborted) setProgress({ message, frac }); },
-      );
-      if (out.boq) swapDoc(boqDoc, { doc, key });
-      setReadings(out.readings);
-      const seededGrids: PageGridMap = {};
-      // Only seed interactive gridlines on PLAN sheets — never on section_detail / notes / index sheets
-      for (const r of out.readings) {
-        if (!isPlanSheetType(r.sheet_type)) continue;
-        const g = seedPageGridFromReading(r);
-        if (g) seededGrids[r.page] = g;
-      }
-      // Preserve any gridlines the user drew/calibrated while OCR was running
-      setPageGrids(prev => ({ ...seededGrids, ...prev }));
-      const modeNote = out.ocrPagesRead > 0
-        ? `OCR เบา ${out.ocrPagesRead} หน้า`
-        : out.cachedPagesHit > 0
-          ? `แคชเร็ว ${out.cachedPagesHit} หน้า`
-          : 'เวกเตอร์';
-      // Preserve any members the user added or cropped while OCR was running
-      const userAdded = bgAddedMembersRef.current;
-      bgAddedMembersRef.current = [];
-      return applyExtraction({
-        fileName, datasetName: opts.datasetName, reviewKey: opts.reviewKey, docId: 'local', members: [...out.members, ...userAdded], completeness: out.completeness,
-        mergeNotes: [], boq: out.boq, boqVariant: opts.boqVariant,
-        audit: {
-          file_name: fileName,
-          file_type: `PDF (${modeNote} · ${(out.elapsedMs / 1000).toFixed(2)} วิ)`,
-          is_scanned: out.ocrPagesRead > 0 || !out.hasTextLayer, page_or_layer_count: out.pageCount, detected_unit: 'm', warnings: out.warnings,
-          material_specs: out.materialSpecs,
-        },
-      }, fileName);
-    } finally {
-      inFlightReadRef.current = false;
+    setReadings(out.readings);
+    const seededGrids: PageGridMap = {};
+    // Only seed interactive gridlines on PLAN sheets — never on section_detail / notes / index sheets
+    for (const r of out.readings) {
+      if (!isPlanSheetType(r.sheet_type)) continue;
+      const g = seedPageGridFromReading(r);
+      if (g) seededGrids[r.page] = g;
     }
+    setPageGrids(seededGrids);
+    const modeNote = out.ocrPagesRead > 0
+      ? `OCR เบา ${out.ocrPagesRead} หน้า`
+      : out.cachedPagesHit > 0
+        ? `แคชเร็ว ${out.cachedPagesHit} หน้า`
+        : 'เวกเตอร์';
+    const outcome = applyExtraction({
+      fileName, datasetName: opts.datasetName, reviewKey: opts.reviewKey, docId: 'local', members: out.members, completeness: out.completeness,
+      mergeNotes: [], boq: out.boq, boqVariant: opts.boqVariant,
+      audit: {
+        file_name: fileName,
+        file_type: `PDF (${modeNote} · ${(out.elapsedMs / 1000).toFixed(2)} วิ)`,
+        is_scanned: out.ocrPagesRead > 0 || !out.hasTextLayer, page_or_layer_count: out.pageCount, detected_unit: 'm', warnings: out.warnings,
+        material_specs: out.materialSpecs,
+      },
+    }, fileName);
+    setActiveTab('review');
+    return outcome;
   };
 
   /** Opening another drawing replaces the open work; ask once the user has reviewed something. */
@@ -467,9 +436,8 @@ export default function App() {
     setNotification(null);
     const ac = new AbortController();
     readAbort.current = ac;
-    // the file on screen keeps its own bytes if this read fails before the canvas swaps
+    // the file on screen keeps its own bytes if this read fails or is stopped: approvals are bound to them
     const shownDrawing = drawingRef.current;
-    docSwappedRef.current = false;
     let finished = false;
     try {
       const drawing = await fileDrawing(file);
@@ -528,7 +496,7 @@ export default function App() {
         type: 'error',
       });
     } finally {
-      if (!finished && !docSwappedRef.current) drawingRef.current = shownDrawing;
+      if (!finished) drawingRef.current = shownDrawing;
       if (readAbort.current === ac) readAbort.current = null;
       setIsProcessing(false);
       setProgress(null);
@@ -1017,7 +985,6 @@ export default function App() {
             }}
             onUpdateMembers={handleUpdateMembers}
             onAddMember={(m) => {
-              if (inFlightReadRef.current) bgAddedMembersRef.current = [...bgAddedMembersRef.current, m];
               const next = [...activeMembers, m];
               commitMembers(next, [...reviewLog, stamp(addEntry([m], activeMembers.length, `เพิ่มชิ้นส่วน ${m.tag} โดยผู้ตรวจ`))]);
               setNotification({ message: `เพิ่ม ${m.tag} เข้าโครงการเรียบร้อยแล้ว`, type: 'success' });

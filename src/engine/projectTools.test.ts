@@ -300,6 +300,31 @@ test('calibrateGridPairDistance snaps ±1.5cm scan jitter (2.99/1.01 -> 3.00/1.0
   // Exact non-modular typed distance (e.g. 2.83m) is NEVER altered
   const calExact = calibrateGridPairDistance(g0, 'y', 0, 1, 2.83, true);
   assert.equal(calExact.y[1].offsetM, 2.83);
+
+  // 2.98m scan jitter on a 3.00m bay snaps cleanly to 3.00m (both bays = 3.00m)
+  const g3 = mergeDetectedGridAxis(undefined, 'x', [0.1000, 0.3000, 0.4987]);
+  const cal3 = calibrateGridPairDistance(g3, 'x', 0, 1, 3.0, true);
+  const bays3 = cal3.x.slice(1).map((l, i) => Number((l.offsetM - cal3.x[i].offsetM).toFixed(3)));
+  assert.deepEqual(bays3, [3.0, 3.0]);
+});
+
+test('two side-by-side plans on the SAME page keep separate gridlines and independent calibration', () => {
+  // Crop Plan 1 (left side of sheet: x = 0.10..0.38)
+  const p1 = mergeDetectedGridAxis(undefined, 'x', [0.10, 0.24, 0.38]);
+  // Crop Plan 2 (right side of SAME sheet: x = 0.58..0.88) -> must KEEP Plan 1 and add Plan 2!
+  const both = mergeDetectedGridAxis(p1, 'x', [0.58, 0.73, 0.88]);
+  assert.equal(both.x.length, 6);
+  assert.deepEqual(both.x.map(l => l.plan), [0, 0, 0, 1, 1, 1]);
+
+  // Calibrate Plan 1 (indices 0-1 = 3.0m) without affecting Plan 2 (indices 3-5 stay 0)
+  const cal1 = calibrateGridPairDistance(both, 'x', 0, 1, 3.0, true);
+  assert.deepEqual(cal1.x.slice(0, 3).map(l => l.offsetM), [0, 3, 6]);
+  assert.deepEqual(cal1.x.slice(3, 6).map(l => l.offsetM), [0, 0, 0]);
+
+  // Calibrate Plan 2 (indices 3-4 = 4.0m) without affecting Plan 1
+  const cal2 = calibrateGridPairDistance(cal1, 'x', 3, 4, 4.0, true);
+  assert.deepEqual(cal2.x.slice(0, 3).map(l => l.offsetM), [0, 3, 6]);
+  assert.deepEqual(cal2.x.slice(3, 6).map(l => l.offsetM), [0, 4, 8]);
 });
 
 test('evaluateProjectQa flags a piece far larger than its type median, and pending reviews', () => {

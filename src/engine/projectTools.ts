@@ -331,7 +331,10 @@ export function snapToDrawnLine(dark: Uint8Array, w: number, h: number, axis: 'x
   return best;
 }
 
-/** Merge newly cropped bubble positions into an existing (or empty) PageGrid axis. */
+/** Merge newly cropped bubble positions into an existing (or empty) PageGrid axis.
+ * Supports multiple plans on the SAME page: if the new crop is spatially disjoint from existing plan(s),
+ * existing plan(s) are preserved and the new crop is added as a separate plan with independent calibration.
+ */
 export function mergeDetectedGridAxis(
   prev: PageGrid | undefined,
   axis: 'x' | 'y',
@@ -340,21 +343,47 @@ export function mergeDetectedGridAxis(
 ): PageGrid {
   const order = positions.map((_, i) => i).sort((a, b) => positions[a] - positions[b]);
   const sorted = order.map(i => positions[i]);
-  // an axis holding several plans' lines: the crop redoes only the plan it covers, the other plans' lines stay
-  const pad = sorted.length > 1 ? (sorted[sorted.length - 1] - sorted[0]) / (sorted.length - 1) / 2 : 0.02;
-  const inCrop = (l: GridAxisLine) => l.pos >= sorted[0] - pad && l.pos <= sorted[sorted.length - 1] + pad;
-  const planned = !!prev?.[axis].some(l => l.plan !== undefined);
-  const others = planned ? prev![axis].filter(l => !inCrop(l)).map(l => ({ ...l })) : [];
-  const old = planned ? prev![axis].filter(inCrop) : prev?.[axis];
-  const plan = planned ? (old!.find(l => l.plan !== undefined)?.plan ?? Math.max(...others.map(l => l.plan ?? 0)) + 1) : undefined;
-  // the same bubbles cropped again (to centre the lines): keep the names and distances already entered
+  const prevAxis = prev?.[axis] || [];
+
+  // Group existing lines by plan id so two plans on the same page stay independent
+  const byPlan = new Map<number, GridAxisLine[]>();
+  for (const l of prevAxis) {
+    const pid = l.plan ?? 0;
+    const arr = byPlan.get(pid) || [];
+    arr.push(l);
+    byPlan.set(pid, arr);
+  }
+
+  const pad = sorted.length > 1 ? Math.min(0.04, (sorted[sorted.length - 1] - sorted[0]) / (sorted.length - 1) / 3) : 0.02;
+  const cropMin = sorted[0] - pad;
+  const cropMax = sorted[sorted.length - 1] + pad;
+  const overlapsCrop = (group: GridAxisLine[]) => {
+    const gMin = Math.min(...group.map(l => l.pos));
+    const gMax = Math.max(...group.map(l => l.pos));
+    return !(cropMax < gMin || cropMin > gMax);
+  };
+
+  const overlappingPids = [...byPlan.entries()].filter(([, grp]) => overlapsCrop(grp)).map(([pid]) => pid);
+  const nonOverlappingPids = [...byPlan.entries()].filter(([, grp]) => !overlapsCrop(grp)).map(([pid]) => pid);
+
+  const hasMultiplePlans = nonOverlappingPids.length > 0 || prevAxis.some(l => l.plan !== undefined);
+  const others: GridAxisLine[] = nonOverlappingPids.flatMap(pid =>
+    (byPlan.get(pid) || []).map(l => ({ ...l, ...(hasMultiplePlans ? { plan: pid } : {}) })),
+  );
+  const old = overlappingPids.length === 1 ? byPlan.get(overlappingPids[0]) : undefined;
+  const targetPlan = !hasMultiplePlans
+    ? undefined
+    : overlappingPids.length > 0
+      ? overlappingPids[0]
+      : Math.max(-1, ...byPlan.keys()) + 1;
+
+  // Re-cropping the same plan with the same bubble count keeps user-entered labels and calibrated distances
   const keep = old && old.length === sorted.length ? [...old].sort((a, b) => a.pos - b.pos) : null;
-  // spacing is unknown until the user enters a distance: offsets stay 0 (shown as "?"), never a guessed 3 m bay
   const lines: GridAxisLine[] = [...others, ...sorted.map((pos, i) => ({
     label: keep ? keep[i].label : axis === 'x' ? String(i + 1) : String.fromCharCode(65 + (i % 26)),
     pos: clamp01(pos),
     offsetM: keep ? keep[i].offsetM : 0,
-    ...(plan !== undefined ? { plan } : {}),
+    ...(targetPlan !== undefined ? { plan: targetPlan } : {}),
     ...(onDrawnLine ? { onDrawnLine: onDrawnLine[order[i]] } : {}),
   }))].sort((a, b) => a.pos - b.pos);
   return {
@@ -407,11 +436,12 @@ export function calibrateGridPairDistance(
     const pxSpan = Math.abs(lines[hi].pos - lines[lo].pos);
     if (pxSpan < 1e-4) return grid;
     const mPerUnit = distanceM / pxSpan;
-    // Architectural gridlines follow 5 cm (0.05 m) modules; snapping pixel-scaled bays within ±1.5 cm
-    // removes scan jitter (e.g. 2.99 / 1.01 -> 3.00 / 1.00) while keeping exact user-typed distances intact.
+    // Architectural gridlines follow 5 cm (0.05 m) modules; snapping pixel-scaled bays within ±1% (1.5–2.4 cm)
+    // removes scan jitter (e.g. 2.98 / 2.99 / 1.01 -> 3.00 / 1.00) while keeping exact user-typed distances intact.
     const snapBay = (v: number) => {
       const mod = Math.round(v * 20) / 20;
-      return Math.abs(v - mod) <= 0.015 ? mod : Number(v.toFixed(3));
+      const tol = Math.min(0.024, Math.max(0.015, v * 0.01));
+      return Math.abs(v - mod) <= tol ? mod : Number(v.toFixed(3));
     };
     const spans = lines.slice(0, -1).map((l, i) => {
       if (hi - lo === 1 && i === lo) return Number(distanceM.toFixed(3));

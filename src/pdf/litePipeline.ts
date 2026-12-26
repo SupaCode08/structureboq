@@ -137,28 +137,29 @@ export function classifyPageTextFast(pt: PageText, isBoqPage: boolean): FastPage
   return classifySheetCodeText(pt.page, full);
 }
 
-// Pass 1: eng-only whitelist worker (laser-sharp on S-01, A-02, EE-01 codes without Thai glyph confusion)
+// Pass 1: parallel eng-only whitelist worker pool (laser-sharp & 3-4x faster on S-01, A-02, EE-01 codes)
 // Pass 2: eng+tha fallback worker (only spawned when Pass 1 finds no English code, catches pure-Thai titles)
-// Both freed via terminateCodeWorker() once PageSelector closes so 4GB RAM machines stay light.
-let codeWorkerPromise: Promise<any> | null = null;
+// All freed via terminateCodeWorker() once PageSelector finishes so 4GB RAM machines stay light.
+let codePool: any[] = [];
 let thaiCodeWorkerPromise: Promise<any> | null = null;
 
-async function getCodeWorker() {
-  if (!codeWorkerPromise) {
-    codeWorkerPromise = (async () => {
-      const { createWorker } = await import('tesseract.js');
-      const w = await createWorker('eng', 1, localTessOpts());
+async function acquireCodePool(n: number): Promise<any[]> {
+  if (codePool.length >= n) return codePool.slice(0, n);
+  const { createWorker } = await import('tesseract.js');
+  const opts = localTessOpts();
+  const needed = n - codePool.length;
+  const created = await Promise.all(
+    Array.from({ length: needed }, async () => {
+      const w = await createWorker('eng', 1, opts);
       await w.setParameters({
         tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-/',
         tessedit_pageseg_mode: '11' as any,
       });
       return w;
-    })().catch(err => {
-      codeWorkerPromise = null;
-      throw err;
-    });
-  }
-  return codeWorkerPromise;
+    }),
+  );
+  codePool = [...codePool, ...created];
+  return codePool.slice(0, n);
 }
 
 async function getThaiCodeWorker() {
@@ -179,79 +180,83 @@ async function getThaiCodeWorker() {
 }
 
 export async function terminateCodeWorker() {
-  const jobs = [codeWorkerPromise, thaiCodeWorkerPromise];
-  codeWorkerPromise = null;
+  const pool = codePool;
+  codePool = [];
+  const tha = thaiCodeWorkerPromise;
   thaiCodeWorkerPromise = null;
-  await Promise.all(
-    jobs.map(async p => {
-      if (!p) return;
-      try {
-        const w = await p;
-        await w?.terminate?.();
-      } catch { /* ignore */ }
-    }),
-  );
+  await Promise.all([
+    ...pool.map(w => w?.terminate?.().catch(() => {})),
+    tha ? tha.then(w => w?.terminate?.()).catch(() => {}) : Promise.resolve(),
+  ]);
 }
 
-let reusableCornerCanvas: HTMLCanvasElement | null = null;
-
 async function ocrTitleCrop(pg: any, vp: any, cx: number, cy: number, cw: number, ch: number, worker: any): Promise<{ photo: boolean; text: string }> {
-  if (!reusableCornerCanvas) reusableCornerCanvas = document.createElement('canvas');
-  const canvas = reusableCornerCanvas;
+  const canvas = document.createElement('canvas');
   canvas.width = cw;
   canvas.height = ch;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, cw, ch);
-  await pg.render({ canvasContext: ctx, viewport: vp, transform: [1, 0, 0, 1, -cx, -cy] } as any).promise;
+  try {
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, cw, ch);
+    await pg.render({ canvasContext: ctx, viewport: vp, transform: [1, 0, 0, 1, -cx, -cy] } as any).promise;
 
-  const imgData = ctx.getImageData(0, 0, cw, ch);
-  if (photoVerdict({ data: imgData.data, width: cw, height: ch, kind: 3 }, 1)) {
-    return { photo: true, text: '' };
+    const imgData = ctx.getImageData(0, 0, cw, ch);
+    if (photoVerdict({ data: imgData.data, width: cw, height: ch, kind: 3 }, 1)) {
+      return { photo: true, text: '' };
+    }
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      const v = lum < 185 ? 0 : 255;
+      d[i] = d[i + 1] = d[i + 2] = v;
+    }
+    ctx.putImageData(imgData, 0, 0);
+    const { data } = await worker.recognize(canvas);
+    return { photo: false, text: (data.text || '').trim() };
+  } finally {
+    canvas.width = 1;
+    canvas.height = 1;
   }
-  const d = imgData.data;
-  for (let i = 0; i < d.length; i += 4) {
-    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    const v = lum < 185 ? 0 : 255;
-    d[i] = d[i + 1] = d[i + 2] = v;
-  }
-  ctx.putImageData(imgData, 0, 0);
-  const { data } = await worker.recognize(canvas);
-  return { photo: false, text: (data.text || '').trim() };
 }
 
 /**
  * 2-Pass Title-Block Classifier:
- * - Pass 1: tight bottom-right corner (x: 0.76..1.00, y: 0.72..1.00) with eng whitelist -> laser-sharp S-01/A-01 codes
+ * - Pass 1 (parallel pool): tight bottom-right corner (x: 0.76..1.00, y: 0.72..1.00) with eng whitelist -> fast S-01/A-01 codes
  * - Pass 2 (only if Pass 1 finds neither code nor skip): wider right title-block (x: 0.72..1.00, y: 0.58..1.00) with eng+tha -> Thai sheet names
  */
-async function classifyScannedCornerFast(doc: PdfDoc, page: number): Promise<FastPageClass> {
+async function classifyScannedCornerPass1(doc: PdfDoc, page: number, engWorker: any): Promise<{ cls: FastPageClass; raw: string; resolved: boolean }> {
+  if (typeof document === 'undefined') return { cls: { page, skip: false, reason: 'หน้าสแกน' }, raw: '', resolved: true };
+  const pg = await doc.getPage(page);
+  try {
+    const scale = 160 / 72;
+    const vp = pg.getViewport({ scale });
+    const x1 = Math.floor(vp.width * 0.76);
+    const y1 = Math.floor(vp.height * 0.72);
+    const w1 = Math.max(60, Math.min(620, Math.ceil(vp.width - x1)));
+    const h1 = Math.max(40, Math.min(480, Math.ceil(vp.height - y1)));
+    const r1 = await ocrTitleCrop(pg, vp, x1, y1, w1, h1, engWorker);
+    if (r1.photo) return { cls: { page, skip: true, reason: 'ภาพประกอบ/หน้าปก' }, raw: '', resolved: true };
+    const cls1 = classifySheetCodeText(page, r1.text);
+    return { cls: cls1, raw: r1.text, resolved: !!(cls1.sheetId || cls1.skip) };
+  } finally {
+    pg.cleanup();
+  }
+}
+
+async function classifyScannedCornerPass2(doc: PdfDoc, page: number, prevRaw: string): Promise<FastPageClass> {
   if (typeof document === 'undefined') return { page, skip: false, reason: 'หน้าสแกน' };
   const pg = await doc.getPage(page);
   try {
-    const scale = 180 / 72;
+    const scale = 160 / 72;
     const vp = pg.getViewport({ scale });
-
-    // Pass 1: Tight bottom-right sheet-code box (eng whitelist)
-    const x1 = Math.floor(vp.width * 0.76);
-    const y1 = Math.floor(vp.height * 0.72);
-    const w1 = Math.max(60, Math.min(680, Math.ceil(vp.width - x1)));
-    const h1 = Math.max(40, Math.min(520, Math.ceil(vp.height - y1)));
-    const engWorker = await getCodeWorker();
-    const r1 = await ocrTitleCrop(pg, vp, x1, y1, w1, h1, engWorker);
-    if (r1.photo) return { page, skip: true, reason: 'ภาพประกอบ/หน้าปก' };
-    const cls1 = classifySheetCodeText(page, r1.text);
-    if (cls1.sheetId || cls1.skip) return cls1;
-
-    // Pass 2: Wider right title-block (eng+tha) for Thai-only sheet headers
     const x2 = Math.floor(vp.width * 0.72);
     const y2 = Math.floor(vp.height * 0.58);
-    const w2 = Math.max(80, Math.min(760, Math.ceil(vp.width - x2)));
-    const h2 = Math.max(60, Math.min(720, Math.ceil(vp.height - y2)));
+    const w2 = Math.max(80, Math.min(700, Math.ceil(vp.width - x2)));
+    const h2 = Math.max(60, Math.min(640, Math.ceil(vp.height - y2)));
     const thaWorker = await getThaiCodeWorker();
     const r2 = await ocrTitleCrop(pg, vp, x2, y2, w2, h2, thaWorker);
     if (r2.photo) return { page, skip: true, reason: 'ภาพประกอบ/หน้าปก' };
-    return classifySheetCodeText(page, `${r1.text}\n${r2.text}`.trim());
+    return classifySheetCodeText(page, `${prevRaw}\n${r2.text}`.trim());
   } finally {
     pg.cleanup();
   }
@@ -317,24 +322,51 @@ export async function classifyPagesFast(
     onProgress?.(pt.page, cls);
   }
 
-  for (const p of scannedPages) {
-    if (signal?.aborted) return out;
-    // Yield so thumbnails & checkboxes stay responsive on low-spec CPUs
-    await new Promise(r => setTimeout(r, 0));
+  if (scannedPages.length > 0) {
+    const poolSize = optimalPoolSize(scannedPages.length);
+    const needPass2: { page: number; raw: string }[] = [];
     try {
-      const cls = await classifyScannedCornerFast(doc, p);
-      out[p] = cls;
-      onProgress?.(p, cls);
-    } catch {
-      const cls: FastPageClass = { page: p, skip: false, reason: CORNER_OCR_FAILED };
-      out[p] = cls;
-      onProgress?.(p, cls);
+      const workers = await acquireCodePool(poolSize);
+      let nextIdx = 0;
+      await Promise.all(
+        workers.map(async worker => {
+          while (nextIdx < scannedPages.length) {
+            if (signal?.aborted) return;
+            const p = scannedPages[nextIdx++];
+            await new Promise(r => setTimeout(r, 0));
+            try {
+              const r = await classifyScannedCornerPass1(doc, p, worker);
+              if (r.resolved) {
+                out[p] = r.cls;
+                onProgress?.(p, r.cls);
+              } else {
+                needPass2.push({ page: p, raw: r.raw });
+              }
+            } catch {
+              const cls: FastPageClass = { page: p, skip: false, reason: CORNER_OCR_FAILED };
+              out[p] = cls;
+              onProgress?.(p, cls);
+            }
+          }
+        }),
+      );
+      // Pass 2 (eng+tha) runs ONLY on pages where Pass 1 found no English sheet code
+      for (const item of needPass2) {
+        if (signal?.aborted) return out;
+        await new Promise(r => setTimeout(r, 0));
+        try {
+          const cls = await classifyScannedCornerPass2(doc, item.page, item.raw);
+          out[item.page] = cls;
+          onProgress?.(item.page, cls);
+        } catch {
+          const cls: FastPageClass = { page: item.page, skip: false, reason: CORNER_OCR_FAILED };
+          out[item.page] = cls;
+          onProgress?.(item.page, cls);
+        }
+      }
+    } finally {
+      void terminateCodeWorker();
     }
-  }
-
-  if (scannedPages.length) {
-    if (reusableCornerCanvas) { reusableCornerCanvas.width = 1; reusableCornerCanvas.height = 1; }
-    void terminateCodeWorker();
   }
 
   if (memoKey) {
@@ -477,7 +509,7 @@ export interface LiteExtractionResult {
   cachedPagesHit: number;
 }
 
-const OCR_CACHE_VER = '#v5p';
+const OCR_CACHE_VER = '#v6p';
 const MAX_OCR_CACHE_PAGES = 150;
 const ocrCacheStore = indexedDbStore<PageOcr>('structboq-ocr-cache', 'pages');
 
@@ -586,6 +618,34 @@ export function dedupeTopAndSideViews(members: ExtractedMember[]): ExtractedMemb
     };
   }
   return out;
+}
+
+/**
+ * Map a bounding box read on a 90° clockwise-rotated crop back to original normalized page [0..1] coordinates.
+ * Forward rotation of crop (rx, ry, rw, rh) by 90° CW at scale s:
+ *   rotX = (rh - v) * s,  rotY = u * s
+ * Inverse:
+ *   u = rotY / s,  v = rh - rotX / s
+ */
+export function mapRotated90CwBox(
+  bbox: { x0: number; y0: number; x1: number; y1: number },
+  rx: number,
+  ry: number,
+  rh: number,
+  rotScale: number,
+  cw: number,
+  ch: number,
+): [number, number, number, number] {
+  const u0 = bbox.y0 / rotScale;
+  const u1 = bbox.y1 / rotScale;
+  const v0 = rh - bbox.x1 / rotScale;
+  const v1 = rh - bbox.x0 / rotScale;
+  return [
+    Math.max(0, Math.min(1, (rx + u0) / cw)),
+    Math.max(0, Math.min(1, (ry + v0) / ch)),
+    Math.max(0, Math.min(1, (rx + u1) / cw)),
+    Math.max(0, Math.min(1, (ry + v1) / ch)),
+  ];
 }
 
 /** Deduplicate OCR words read twice in 4% tile overlap seams, keeping the higher-confidence word. */
@@ -722,7 +782,8 @@ async function ocrScannedPageLight(doc: PdfDoc, page: number, workers: ScanWorke
   const rows = rh > 1300 ? 2 : 1;
   const ovX = cols > 1 ? Math.round(rw * 0.04) : 0;
   const ovY = rows > 1 ? Math.round(rh * 0.04) : 0;
-  const tiles: { x: number; y: number; w: number; h: number; canvas: HTMLCanvasElement }[] = [];
+  type TileJob = { x: number; y: number; w: number; h: number; canvas: HTMLCanvasElement; rot90?: { rx: number; ry: number; rh: number; scale: number } };
+  const tiles: TileJob[] = [];
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       const tx0 = rx + (c === 0 ? 0 : Math.floor(rw / 2) - ovX);
@@ -738,6 +799,23 @@ async function ocrScannedPageLight(doc: PdfDoc, page: number, workers: ScanWorke
       tiles.push({ x: tx0, y: ty0, w: tw, h: th, canvas: tc });
     }
   }
+  // Add 1 lightweight 90° CW-rotated tile (capped 1600px) into the SAME parallel queue
+  // so vertical beam depths (0.40, 0.50) & Y-axis grid dims (1.00, 3.00, 5.00) are read with vertical: true!
+  const rotScale = Math.min(1, 1600 / Math.max(1, rw, rh));
+  const rotW = Math.max(8, Math.round(rh * rotScale));
+  const rotH = Math.max(8, Math.round(rw * rotScale));
+  const rotC = document.createElement('canvas');
+  rotC.width = rotW;
+  rotC.height = rotH;
+  const rctx = rotC.getContext('2d')!;
+  rctx.fillStyle = '#FFFFFF';
+  rctx.fillRect(0, 0, rotW, rotH);
+  rctx.translate(rotW, 0);
+  rctx.rotate(Math.PI / 2);
+  rctx.scale(rotScale, rotScale);
+  rctx.drawImage(canvas, rx, ry, rw, rh, 0, 0, rw, rh);
+  tiles.push({ x: rx, y: ry, w: rotW, h: rotH, canvas: rotC, rot90: { rx, ry, rh, scale: rotScale } });
+
   canvas.width = 1;
   canvas.height = 1;
 
@@ -755,12 +833,19 @@ async function ocrScannedPageLight(doc: PdfDoc, page: number, workers: ScanWorke
         for (const w of rawWords) {
           const text = (w.text || '').trim();
           if (!text || !w.bbox || (w.confidence ?? 0) < 25) continue;
-          const x0 = Math.max(0, Math.min(1, (w.bbox.x0 + tile.x) / cw));
-          const y0 = Math.max(0, Math.min(1, (w.bbox.y0 + tile.y) / ch));
-          const x1 = Math.max(0, Math.min(1, (w.bbox.x1 + tile.x) / cw));
-          const y1 = Math.max(0, Math.min(1, (w.bbox.y1 + tile.y) / ch));
-          const vertical = (y1 - y0) * ch > (x1 - x0) * cw * 1.3 && text.length > 1;
-          collected.push({ text, x0, y0, x1, y1, vertical, conf: Math.round(w.confidence || 0) });
+          if (tile.rot90) {
+            // Rotated pass targets vertical dimensions & numeric tags (0.40, 0.50, 3.00, 5.00) — drop non-numeric noise
+            if (!/\d/.test(text)) continue;
+            const [x0, y0, x1, y1] = mapRotated90CwBox(w.bbox, tile.rot90.rx, tile.rot90.ry, tile.rot90.rh, tile.rot90.scale, cw, ch);
+            collected.push({ text, x0, y0, x1, y1, vertical: true, conf: Math.round(w.confidence || 0) });
+          } else {
+            const x0 = Math.max(0, Math.min(1, (w.bbox.x0 + tile.x) / cw));
+            const y0 = Math.max(0, Math.min(1, (w.bbox.y0 + tile.y) / ch));
+            const x1 = Math.max(0, Math.min(1, (w.bbox.x1 + tile.x) / cw));
+            const y1 = Math.max(0, Math.min(1, (w.bbox.y1 + tile.y) / ch));
+            const vertical = (y1 - y0) * ch > (x1 - x0) * cw * 1.3 && text.length > 1;
+            collected.push({ text, x0, y0, x1, y1, vertical, conf: Math.round(w.confidence || 0) });
+          }
         }
       } finally {
         tile.canvas.width = 1;

@@ -6,6 +6,7 @@ import {
   dedupeTopAndSideViews,
   extractLitePages,
   isPlanSheetType,
+  mapRotated90CwBox,
   mergeCroppedMemberIntoExisting,
   parseMemberFromText,
   parseMembersFromText,
@@ -141,4 +142,14 @@ test('extractLitePages reads vector PDF via mock PdfDoc and preserves PDF point 
   assert.equal(res.hasTextLayer, true);
   assert.equal(res.readings.length, 1);
   assert.equal(res.readings[0].page, 1);
+});
+
+test('mapRotated90CwBox accurately inverts 90° CW rotated vertical dimensions back to page [0..1]', () => {
+  // Original crop: rx=100, ry=50, rw=200, rh=100 inside a 1000x500 page, rotScale=1
+  // Vertical text "0.50" at original crop u in [10,20], v in [40,80] rotates 90° CW to bx in [20,60], by in [10,20]
+  const [x0, y0, x1, y1] = mapRotated90CwBox({ x0: 20, y0: 10, x1: 60, y1: 20 }, 100, 50, 100, 1, 1000, 500);
+  assert.equal(x0, 0.11); // (100 + 10) / 1000
+  assert.equal(x1, 0.12); // (100 + 20) / 1000
+  assert.equal(y0, 0.18); // (50 + 40) / 500
+  assert.equal(y1, 0.26); // (50 + 80) / 500
 });

@@ -41,8 +41,11 @@ interface PdfViewerProps {
 
 interface View { s: number; tx: number; ty: number }
 
-// gridline ink: indigo of a setting-out line; red where the line is not on the gridline drawn on the sheet
+// gridline ink: distinct palette per plan on the same page; red where the line is not on the gridline drawn on the sheet
 const GRID_INK = '#2343C4';
+const GRID_PLAN_INKS = ['#2343C4', '#059669', '#7C3AED', '#D97706'];
+const planInk = (l: { plan?: number; onDrawnLine?: boolean }) =>
+  l.onDrawnLine === false ? GRID_OFF : GRID_PLAN_INKS[(l.plan ?? 0) % GRID_PLAN_INKS.length];
 const GRID_OFF = '#B4232F';
 
 /**
@@ -288,7 +291,7 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
     });
     arr.forEach((l, idx) => {
       const picked = calPick?.axis === axis && (calPick.idxA === idx || calPick.idxB === idx);
-      const ink = l.onDrawnLine === false ? GRID_OFF : GRID_INK;
+      const ink = planInk(l);
       out.push(
         <button
           key={`b${axis}${idx}`}
@@ -431,7 +434,7 @@ const ViewerBody: React.FC<PdfViewerProps & { full: boolean; onToggleFull: () =>
                 {(['x', 'y'] as const).flatMap(axis => grid[axis].map((l, idx) => {
                   const vert = axis === 'x';
                   const picked = calPick?.axis === axis && (calPick.idxA === idx || calPick.idxB === idx);
-                  const ink = l.onDrawnLine === false ? GRID_OFF : GRID_INK;
+                  const ink = planInk(l);
                   return (
                     <div
                       key={`g${axis}-${idx}`}
