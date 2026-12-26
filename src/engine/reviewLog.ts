@@ -170,3 +170,29 @@ export const fmtValue = (v: unknown) => (v === undefined || v === null || v === 
 /** Entries that touched one member, newest first. */
 export const entriesFor = (log: ReviewLogEntry[], memberIndex: number) =>
   log.filter(e => e.indices.includes(memberIndex)).sort((a, b) => b.at.localeCompare(a.at));
+
+/**
+ * Remap reviewLog indices after deleting member at `deletedIdx`:
+ * removes references to `deletedIdx` and decrements every index > deletedIdx by 1
+ * so Undo never overwrites the wrong member.
+ */
+export function remapLogAfterDelete(log: ReviewLogEntry[], deletedIdx: number): ReviewLogEntry[] {
+  const out: ReviewLogEntry[] = [];
+  for (const e of log) {
+    const keepPos: number[] = [];
+    for (let k = 0; k < e.indices.length; k++) {
+      if (e.indices[k] !== deletedIdx) keepPos.push(k);
+    }
+    if (!keepPos.length) continue;
+    const indices = keepPos.map(k => (e.indices[k] > deletedIdx ? e.indices[k] - 1 : e.indices[k]));
+    out.push({
+      ...e,
+      indices,
+      before: e.before.length ? keepPos.map(k => e.before[k]).filter(Boolean) : [],
+      ...(e.fingerprintBefore ? { fingerprintBefore: keepPos.map(k => e.fingerprintBefore![k]) } : {}),
+      ...(e.fingerprintAfter ? { fingerprintAfter: keepPos.map(k => e.fingerprintAfter![k]) } : {}),
+      ...(e.refs ? { refs: keepPos.map(k => e.refs![k]) } : {}),
+    });
+  }
+  return out;
+}

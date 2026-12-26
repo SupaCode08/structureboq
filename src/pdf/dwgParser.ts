@@ -9,12 +9,16 @@ let dwgPromise: Promise<LibreDwgEx> | null = null;
 
 function defaultWasmDir(): string {
   const base = (import.meta as any).env?.BASE_URL ?? '/';
-  return `${base.endsWith('/') ? base : `${base}/`}wasm/`;
+  const rel = `${base.endsWith('/') ? base : `${base}/`}wasm/`;
+  return typeof window !== 'undefined' ? new URL(rel, window.location.href).href : rel;
 }
 
 async function getLibreDwg(wasmDir?: string): Promise<LibreDwgEx> {
   if (!dwgPromise || wasmDir) {
-    const p = LibreDwg.create(wasmDir ?? defaultWasmDir());
+    const p = LibreDwg.create(wasmDir ?? defaultWasmDir()).catch(err => {
+      if (!wasmDir) dwgPromise = null;
+      throw err;
+    });
     if (!wasmDir) dwgPromise = p;
     return p;
   }

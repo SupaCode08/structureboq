@@ -91,6 +91,7 @@ const PIN_COLOR: Record<string, { stroke: string; fill: string; badge: string }>
 export async function buildPinnedPdfBlob(
   items: CalculatedQuantity[],
   pageUrl: (page: number, dpi: number) => Promise<string>,
+  opts?: { revokeUrls?: boolean },
 ): Promise<{ blob: Blob; pageCount: number; pinCount: number }> {
   const byPage = new Map<number, { box: [number, number, number, number]; label: string; type: string }[]>();
   let pinCount = 0;
@@ -123,6 +124,7 @@ export async function buildPinnedPdfBlob(
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, c.width, c.height);
     ctx.drawImage(im, 0, 0);
+    if (opts?.revokeUrls) URL.revokeObjectURL(url);
 
     const fontPx = Math.max(12, Math.round(Math.min(c.width, c.height) * 0.011));
     ctx.font = `bold ${fontPx}px sans-serif`;

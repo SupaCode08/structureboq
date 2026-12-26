@@ -2,7 +2,7 @@
  * StructBOQ v2 Lite Pipeline:
  * - Zero ONNX / PaddleOCR (0 MB heavy models, <50 MB RAM on low-spec machines)
  * - 2-Tier Fast Page Classifier using battle-tested titleBlock.ts + local public/tesseract/
- * - Real 20ms deterministic reading via sheetReader + barNotation + sheetMerge + scheduleParser
+ * - Real 20ms deterministic reading via sheetReader + barNotation + sheetMerge
  * - Multi-row On-Demand ROI Crop OCR using local public/tesseract/ + barNotation.ts (never guesses unread dims)
  */
 import type { PDFDocumentProxy } from 'pdfjs-dist';
@@ -48,13 +48,15 @@ export function clearRenderCache() {
   pageCache.clear();
 }
 
-export async function renderPageUrl(doc: PdfDoc, page: number, dpi: number, docKey: string): Promise<string> {
+export async function renderPageUrl(doc: PdfDoc, page: number, dpi: number, docKey: string, bypassCache = false): Promise<string> {
   const key = `${docKey}:${page}:${dpi}`;
-  const hit = pageCache.get(key);
-  if (hit) {
-    pageCache.delete(key);
-    pageCache.set(key, hit);
-    return hit;
+  if (!bypassCache) {
+    const hit = pageCache.get(key);
+    if (hit) {
+      pageCache.delete(key);
+      pageCache.set(key, hit);
+      return hit;
+    }
   }
   const pg = await doc.getPage(page);
   const vp = pg.getViewport({ scale: dpi / 72 });
@@ -70,7 +72,10 @@ export async function renderPageUrl(doc: PdfDoc, page: number, dpi: number, docK
   const blob = await new Promise<Blob>((res, rej) =>
     canvas.toBlob(b => (b ? res(b) : rej(new Error('canvas render failed'))), 'image/jpeg', 0.92),
   );
+  canvas.width = 1;
+  canvas.height = 1;
   const url = URL.createObjectURL(blob);
+  if (bypassCache) return url;
   pageCache.set(key, url);
   while (pageCache.size > MAX_CACHE) {
     const oldest = pageCache.keys().next().value;
@@ -472,7 +477,21 @@ export interface LiteExtractionResult {
   cachedPagesHit: number;
 }
 
+const OCR_CACHE_VER = '#v5p';
+const MAX_OCR_CACHE_PAGES = 150;
 const ocrCacheStore = indexedDbStore<PageOcr>('structboq-ocr-cache', 'pages');
+
+/** Prune obsolete OCR cache versions and cap stored pages so IndexedDB never grows unbounded. */
+async function pruneOcrCache() {
+  if (!ocrCacheStore) return;
+  try {
+    const keys = await ocrCacheStore.keys();
+    const stale = keys.filter(k => !k.includes(OCR_CACHE_VER));
+    const current = keys.filter(k => k.includes(OCR_CACHE_VER));
+    const overflow = current.length > MAX_OCR_CACHE_PAGES ? current.slice(0, current.length - MAX_OCR_CACHE_PAGES) : [];
+    for (const k of [...stale, ...overflow]) await ocrCacheStore.delete(k);
+  } catch { /* ignore quota/storage errors */ }
+}
 
 /**
  * Pure helper: merge newly cropped/read member specs (from section detail / side view)
@@ -567,94 +586,6 @@ export function dedupeTopAndSideViews(members: ExtractedMember[]): ExtractedMemb
     };
   }
   return out;
-}
-
-/**
- * Pure ~3ms raster line extractor from binarized RGBA pixels:
- * recovers normalized horizontal (hsegs: [x0, y, x1]) and vertical (vsegs: [x, y0, y1])
- * structural grid/box lines so sheetReader.ts works on scanned drawings like vector PDFs.
- */
-export function extractLineSegmentsFromBinarized(
-  rgba: Uint8ClampedArray,
-  w: number,
-  h: number,
-  maxPerAxis = 350,
-): { hsegs: [number, number, number][]; vsegs: [number, number, number][] } {
-  const minH = Math.max(24, Math.floor(w * 0.035));
-  const minV = Math.max(24, Math.floor(h * 0.035));
-  const isDark = (x: number, y: number) => rgba[(y * w + x) * 4] < 140;
-
-  const rawH: [number, number, number][] = [];
-  for (let y = 0; y < h; y += 2) {
-    let runStart = -1;
-    let gap = 0;
-    for (let x = 0; x < w; x++) {
-      if (isDark(x, y)) {
-        if (runStart < 0) runStart = x;
-        gap = 0;
-      } else if (runStart >= 0) {
-        gap++;
-        if (gap > 2) {
-          const runEnd = x - gap;
-          if (runEnd - runStart >= minH) rawH.push([runStart, y, runEnd]);
-          runStart = -1;
-          gap = 0;
-        }
-      }
-    }
-    if (runStart >= 0 && w - 1 - runStart >= minH) rawH.push([runStart, y, w - 1]);
-  }
-
-  const rawV: [number, number, number][] = [];
-  for (let x = 0; x < w; x += 2) {
-    let runStart = -1;
-    let gap = 0;
-    for (let y = 0; y < h; y++) {
-      if (isDark(x, y)) {
-        if (runStart < 0) runStart = y;
-        gap = 0;
-      } else if (runStart >= 0) {
-        gap++;
-        if (gap > 2) {
-          const runEnd = y - gap;
-          if (runEnd - runStart >= minV) rawV.push([x, runStart, runEnd]);
-          runStart = -1;
-          gap = 0;
-        }
-      }
-    }
-    if (runStart >= 0 && h - 1 - runStart >= minV) rawV.push([x, runStart, h - 1]);
-  }
-
-  // Collapse thick lines (adjacent scan rows/cols within 3px with overlapping spans)
-  const mergedH: [number, number, number][] = [];
-  for (const seg of rawH) {
-    const prev = mergedH.find(m => Math.abs(m[1] - seg[1]) <= 3 && seg[0] <= m[2] + 4 && seg[2] >= m[0] - 4);
-    if (prev) {
-      prev[0] = Math.min(prev[0], seg[0]);
-      prev[2] = Math.max(prev[2], seg[2]);
-    } else {
-      mergedH.push([...seg]);
-    }
-  }
-  const mergedV: [number, number, number][] = [];
-  for (const seg of rawV) {
-    const prev = mergedV.find(m => Math.abs(m[0] - seg[0]) <= 3 && seg[1] <= m[2] + 4 && seg[2] >= m[1] - 4);
-    if (prev) {
-      prev[1] = Math.min(prev[1], seg[1]);
-      prev[2] = Math.max(prev[2], seg[2]);
-    } else {
-      mergedV.push([...seg]);
-    }
-  }
-
-  mergedH.sort((a, b) => (b[2] - b[0]) - (a[2] - a[0]));
-  mergedV.sort((a, b) => (b[2] - b[1]) - (a[2] - a[1]));
-
-  return {
-    hsegs: mergedH.slice(0, maxPerAxis).map(([x0, y, x1]) => [x0 / w, y / h, x1 / w]),
-    vsegs: mergedV.slice(0, maxPerAxis).map(([x, y0, y1]) => [x / w, y0 / h, y1 / h]),
-  };
 }
 
 /** Deduplicate OCR words read twice in 4% tile overlap seams, keeping the higher-confidence word. */
@@ -911,7 +842,7 @@ export async function extractLitePages(
         continue;
       }
       if (opts?.skipScanOcr) continue;
-      const cacheKey = opts?.fileHash ? `${opts.fileHash}#v5p${t.page}` : undefined;
+      const cacheKey = opts?.fileHash ? `${opts.fileHash}${OCR_CACHE_VER}${t.page}` : undefined;
       if (cacheKey && ocrCacheStore) {
         try {
           const hit = await ocrCacheStore.get(cacheKey);
@@ -931,6 +862,7 @@ export async function extractLitePages(
       onProgress?.(`เริ่มอ่านแบบสแกน ${scanQueue.length} หน้า (2×2 ชัดสูง · ${poolSize} workers)…`, 0.2);
       const workers = await acquireScanPool(poolSize);
       try {
+        void pruneOcrCache();
         for (let i = 0; i < scanQueue.length; i++) {
           if (opts?.abortSignal?.aborted) throw new DOMException('aborted', 'AbortError');
           const job = scanQueue[i];
@@ -989,10 +921,24 @@ export async function extractLitePages(
   };
 }
 
-// Local eng+tha Tesseract worker from public/tesseract/ — loaded ONLY on demand when user crops a region
+// Local eng+tha Tesseract worker from public/tesseract/ — loaded ONLY on demand when user crops a region,
+// and auto-terminated after 60s idle so 4GB RAM machines stay light.
 let tessWorkerPromise: Promise<any> | null = null;
+let tessIdleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleTessIdleTerminate() {
+  if (tessIdleTimer) clearTimeout(tessIdleTimer);
+  tessIdleTimer = setTimeout(() => {
+    tessIdleTimer = null;
+    if (!tessWorkerPromise) return;
+    const p = tessWorkerPromise;
+    tessWorkerPromise = null;
+    p.then(w => w?.terminate?.()).catch(() => {});
+  }, 60_000);
+}
 
 async function getTessWorker() {
+  if (tessIdleTimer) { clearTimeout(tessIdleTimer); tessIdleTimer = null; }
   if (!tessWorkerPromise) {
     tessWorkerPromise = (async () => {
       const { createWorker } = await import('tesseract.js');
@@ -1041,8 +987,14 @@ export async function ocrCropFromImage(
   ctx.putImageData(imData, 0, 0);
 
   const worker = await getTessWorker();
-  const { data } = await worker.recognize(canvas);
-  return { text: (data.text || '').trim(), confidence: Math.round(data.confidence || 0) };
+  try {
+    const { data } = await worker.recognize(canvas);
+    canvas.width = 1;
+    canvas.height = 1;
+    return { text: (data.text || '').trim(), confidence: Math.round(data.confidence || 0) };
+  } finally {
+    scheduleTessIdleTerminate();
+  }
 }
 
 /** Parse "1,3-5" page spec string into sorted 1-based page numbers. */

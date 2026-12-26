@@ -16,12 +16,8 @@ interface Props {
   file: File;
   fileHash: string;
   onProcess: (selection: PageSelection) => void;
-  /** read the whole file and let the reader find the structural sheets (the behaviour without a selection) */
-  onReadAll: () => void;
   /** open PDF immediately for manual gridline + click-to-place without running OCR */
   onQuickOpen?: () => void;
-  /** optional step: inspect/adjust detected gridlines on selected pages before OCR */
-  onTrackGrid?: (selection: PageSelection) => void;
   onCancel: () => void;
   busy: boolean;
 }
@@ -111,7 +107,7 @@ const Thumb: React.FC<{
   );
 };
 
-export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onReadAll, onQuickOpen, onTrackGrid, onCancel, busy }) => {
+export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onQuickOpen, onCancel, busy }) => {
   const [doc, setDoc] = useState<PdfDoc | null>(null);
   const [error, setError] = useState('');
   const [sel, setSel] = useState<PageSelection | null>(null);
@@ -213,12 +209,6 @@ export const PageSelector: React.FC<Props> = ({ file, fileHash, onProcess, onRea
           {onQuickOpen && (
             <button type="button" className={btn} onClick={onQuickOpen} disabled={busy} title="เปิดดูแบบทันทีโดยไม่รัน OCR — ตีผังกริดและครอบอ่านเฉพาะจุดเองได้">
               เปิดดูแบบทันที (ไม่อ่าน OCR)
-            </button>
-          )}
-          {onTrackGrid && (
-            <button type="button" disabled={busy || !canProcess(sel)} onClick={() => { rememberSelection(browserStore(), sel); onTrackGrid(sel); }}
-              className="px-2.5 py-1 rounded-md border border-blue-400 bg-blue-50 text-blue-800 text-sm font-medium hover:bg-blue-100 disabled:opacity-40">
-              ตรวจกริดก่อนอ่าน
             </button>
           )}
           <button type="button" disabled={busy || !canProcess(sel)} onClick={() => { rememberSelection(browserStore(), sel); onProcess(sel); }}

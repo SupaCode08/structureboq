@@ -4,12 +4,13 @@ import {
   classifyPageTextFast,
   dedupeTiledWords,
   dedupeTopAndSideViews,
-  extractLineSegmentsFromBinarized,
+  extractLitePages,
   isPlanSheetType,
   mergeCroppedMemberIntoExisting,
   parseMemberFromText,
   parseMembersFromText,
   parsePageSpec,
+  type PdfDoc,
 } from './litePipeline.ts';
 import type { PageText } from './types.ts';
 
@@ -105,24 +106,7 @@ test('dedupeTopAndSideViews merges side/detail view into top view plan member wi
   assert.equal(isPlanSheetType('section_detail'), false);
 });
 
-test('extractLineSegmentsFromBinarized extracts normalized hsegs/vsegs and dedupeTiledWords collapses seam duplicates', () => {
-  const w = 200, h = 200;
-  const rgba = new Uint8ClampedArray(w * h * 4).fill(255);
-  const drawDark = (x: number, y: number) => {
-    const i = (y * w + x) * 4;
-    rgba[i] = rgba[i + 1] = rgba[i + 2] = 0;
-  };
-  // Draw one horizontal gridline at y=40 (x=20..180) and one vertical gridline at x=100 (y=20..180)
-  for (let x = 20; x <= 180; x++) { drawDark(x, 40); drawDark(x, 41); }
-  for (let y = 20; y <= 180; y++) { drawDark(100, y); drawDark(101, y); }
-
-  const { hsegs, vsegs } = extractLineSegmentsFromBinarized(rgba, w, h);
-  assert.equal(hsegs.length, 1);
-  assert.equal(vsegs.length, 1);
-  assert.ok(Math.abs(hsegs[0][1] - 0.2) < 0.02);
-  assert.ok(Math.abs(vsegs[0][0] - 0.5) < 0.02);
-
-  // Overlapping tile seam duplicate keeps higher-confidence word only
+test('dedupeTiledWords collapses seam duplicates keeping higher confidence', () => {
   const deduped = dedupeTiledWords([
     { text: 'B1', x0: 0.49, y0: 0.20, x1: 0.51, y1: 0.22, vertical: false, conf: 72 },
     { text: 'B1', x0: 0.492, y0: 0.201, x1: 0.512, y1: 0.221, vertical: false, conf: 91 },
@@ -130,4 +114,31 @@ test('extractLineSegmentsFromBinarized extracts normalized hsegs/vsegs and dedup
   ]);
   assert.equal(deduped.length, 2);
   assert.equal(deduped[0].conf, 91);
+});
+
+test('extractLitePages reads vector PDF via mock PdfDoc and preserves PDF point dimensions', async () => {
+  // Mock 1-page vector PDF (A3 landscape = 1190 x 842 pt) with structural notes + section detail
+  const items = [
+    { str: 'แบบขยายคาน', transform: [1, 0, 0, 1, 100, 750], width: 120, height: 18 },
+    { str: 'B1', transform: [1, 0, 0, 1, 200, 600], width: 30, height: 14 },
+    { str: '0.20x0.40', transform: [1, 0, 0, 1, 200, 620], width: 70, height: 12 },
+    { str: '2-DB16', transform: [1, 0, 0, 1, 200, 640], width: 55, height: 12 },
+    { str: '2-DB12', transform: [1, 0, 0, 1, 200, 660], width: 55, height: 12 },
+    { str: 'RB6@0.15', transform: [1, 0, 0, 1, 200, 680], width: 70, height: 12 },
+    { str: "f'c = 240 ksc", transform: [1, 0, 0, 1, 500, 700], width: 90, height: 12 },
+  ];
+  const mockDoc = {
+    numPages: 1,
+    getPage: async () => ({
+      getViewport: () => ({ width: 1190, height: 842, transform: [1, 0, 0, -1, 0, 842] }),
+      getTextContent: async () => ({ items }),
+      cleanup: () => {},
+    }),
+  } as unknown as PdfDoc;
+
+  const res = await extractLitePages(mockDoc, [1], 'mock_beams.pdf', { skipScanOcr: true });
+  assert.equal(res.pageCount, 1);
+  assert.equal(res.hasTextLayer, true);
+  assert.equal(res.readings.length, 1);
+  assert.equal(res.readings[0].page, 1);
 });

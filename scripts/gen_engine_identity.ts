@@ -79,11 +79,11 @@ export function verifyBuildIdentity(dir: string, root = ROOT): { ok: boolean; re
 }
 
 export const OCR_IDENTITY_MODULE = 'src/pdf/ocrIdentity.ts';
-const OCR_PACKAGES = ['tesseract.js', '@gutenye/ocr-models', 'onnxruntime-web', 'pdfjs-dist'];
-/** Entry files of the page-reading path: page OCR, scan preparation and the Paddle reader and its worker. */
-export const OCR_ENTRIES = ['src/pdf/pdfOcrPipeline.ts', 'src/pdf/scanPrep.ts', 'src/pdf/paddleOcr.ts', 'src/pdf/paddleWorker.ts'];
-/** Where the OCR engines, their settings and the page rendering are set up (taken as a whole file: the rest of it is the reader's wiring). */
-export const OCR_SETUP = 'src/pdf/browserPipeline.ts';
+const OCR_PACKAGES = ['tesseract.js', 'pdfjs-dist'];
+/** Entry files of the page-reading path: lightweight Tesseract + pdf.js pipeline. */
+export const OCR_ENTRIES = ['src/pdf/litePipeline.ts'];
+/** Where the OCR engine, its settings and page rendering are set up. */
+export const OCR_SETUP = 'src/pdf/litePipeline.ts';
 /** Files whose edit can change a cached page OCR (relative to root, sorted): the entries and everything they import, plus the setup file. A reader, merge, selection, cache or UI edit is not among them. */
 export function ocrSources(root = ROOT): string[] {
   const files = new Set<string>([OCR_SETUP]);

@@ -4,8 +4,6 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {engineIdentityPlugin} from './scripts/gen_engine_identity';
 
-const isolation = { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'credentialless' };
-
 export default defineConfig(() => {
   return {
     // GitHub Pages serves the site under /<repo>/; the deploy workflow sets BASE_PATH

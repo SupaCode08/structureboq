@@ -59,7 +59,6 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
             fileHash={pending.key}
             busy={busy}
             onProcess={sel => { onFileUpload(pending.file, toPageSpec(sel), sel); setPending(null); }}
-            onReadAll={() => { onFileUpload(pending.file); setPending(null); }}
             onQuickOpen={onQuickOpenPdf ? () => { onQuickOpenPdf(pending.file); setPending(null); } : undefined}
             onCancel={() => setPending(null)}
           />

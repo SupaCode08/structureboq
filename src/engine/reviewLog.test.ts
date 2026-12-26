@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { logEntryFor, undoEntry, canUndo, addEntry, readingSignature, savedReviewState, latestUndoable } from './reviewLog.ts';
+import { logEntryFor, undoEntry, canUndo, addEntry, readingSignature, savedReviewState, latestUndoable, remapLogAfterDelete } from './reviewLog.ts';
 
 const m = (tag: string, extra: any = {}) => ({ tag, memberType: 'FOOTING', gridLocation: 'A/1', count: 1, width: 0.9, depth: 0.9, length: 0, ...extra }) as any;
 
@@ -66,4 +66,23 @@ test('a saved review is restored only on the same reading; one of another readin
   assert.equal(savedReviewState({ base: JSON.stringify(reading) }, reading), 'same', 'reviews saved before the hash still restore');
   assert.equal(savedReviewState({ base: readingSignature([m('B1', 0.25)]) }, reading), 'stale');
   assert.equal(readingSignature(reading).length, 64, 'a hash, not the whole reading again');
+});
+
+test('remapLogAfterDelete shifts higher indices and drops deleted member entries so Undo stays accurate', () => {
+  const v0 = [m('F1'), m('C1'), m('B1', { length: 3 })];
+  const v1 = v0.map((x, i) => (i === 2 ? { ...x, length: 4.5 } : x));
+  const eB1 = logEntryFor(v0, v1, [2], new Date('2026-10-19T10:00:00Z'))!;
+  const eF1 = logEntryFor(v0, v0.map((x, i) => (i === 0 ? { ...x, length: 0.3 } : x)), [0], new Date('2026-10-19T10:01:00Z'))!;
+
+  // Delete index 0 (F1) -> remaining members are [C1 (0), B1 (1)]
+  const afterDel = v1.filter((_, i) => i !== 0);
+  const remapped = remapLogAfterDelete([eB1, eF1], 0);
+  assert.equal(remapped.length, 1);
+  assert.deepEqual(remapped[0].indices, [1]);
+
+  // Undo reverts B1 (now at index 1) without touching C1 (index 0)
+  const undone = undoEntry(afterDel, remapped[0]);
+  assert.equal(undone[0].tag, 'C1');
+  assert.equal(undone[1].tag, 'B1');
+  assert.equal(undone[1].length, 3);
 });
